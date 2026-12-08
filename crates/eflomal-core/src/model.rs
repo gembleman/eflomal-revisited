@@ -1006,7 +1006,11 @@ mod tests {
         let den = 0.5 * 129.0 + 4.0;
         let jp = |d: f64| (0.5 + d) / den;
         let lw = 0.001 / 0.003 * 0.8;
-        let want = [lw * jp(1.0) * jp(0.0), lw * jp(3.0) * jp(3.0), lw * jp(0.0) * jp(1.0)];
+        let want = [
+            lw * jp(1.0) * jp(0.0),
+            lw * jp(3.0) * jp(3.0),
+            lw * jp(0.0) * jp(1.0),
+        ];
         for k in 0..3 {
             assert!((f64::from(w[k]) / want[k] - 1.0).abs() < 1e-5, "{k}");
         }

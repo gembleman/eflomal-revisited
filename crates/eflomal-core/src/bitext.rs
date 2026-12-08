@@ -22,6 +22,7 @@
 use std::borrow::Cow;
 use std::fs::File;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use memchr::memmem;
 use rayon::prelude::*;
@@ -235,11 +236,16 @@ impl Parsed {
             || side_stats(&c.vocab, c.first.tokens(), lowercase),
             || side_stats(&c.vocab, c.second.tokens(), lowercase),
         );
+        let both_sides = (0..c.len())
+            .into_par_iter()
+            .filter(|&k| c.first.line_len(k) > 0 && c.second.line_len(k) > 0)
+            .count() as u64;
         CorpusStats {
             lines: c.len() as u64,
             lowercase,
             source,
             target,
+            both_sides: Some(both_sides),
         }
     }
 
@@ -262,25 +268,17 @@ impl Parsed {
 
 /// Token, type and singleton counts of one side (types after lowercasing, if on).
 fn side_stats(shared: &Vocab, tokens: &[u32], lowercase: bool) -> SideStats {
-    // occurrences per shared id, then merged per (lowercased) word
-    let hist = tokens
-        .par_chunks(1 << 20)
-        .map(|c| {
-            let mut h = vec![0u64; shared.len()];
-            for &t in c {
-                h[t as usize] += 1;
-            }
-            h
-        })
-        .reduce(
-            || vec![0u64; shared.len()],
-            |mut a, b| {
-                a.iter_mut().zip(b).for_each(|(x, y)| *x += y);
-                a
-            },
-        );
+    // occurrences per shared id (one shared array of integer counters: the sum does not depend
+    // on the order), then merged per (lowercased) word
+    let hist: Vec<AtomicU64> = (0..shared.len()).map(|_| AtomicU64::new(0)).collect();
+    tokens.par_chunks(1 << 20).for_each(|c| {
+        for &t in c {
+            hist[t as usize].fetch_add(1, Ordering::Relaxed);
+        }
+    });
     let mut per_word: FxHashMap<Cow<[u8]>, u64> = FxHashMap::default();
-    for (id, &n) in hist.iter().enumerate() {
+    for (id, n) in hist.iter().enumerate() {
+        let n = n.load(Ordering::Relaxed);
         if n > 0 {
             *per_word
                 .entry(normalize(
@@ -693,6 +691,40 @@ fn build_side(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn side_stats_over_many_chunks_equal_a_naive_count() {
+        let mut x: u64 = 12345;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let n = 3 * (1 << 20) + 17;
+        let mut text = String::new();
+        let mut naive: std::collections::HashMap<String, u64> = Default::default();
+        for k in 0..n {
+            let id = (next() % 3000).pow(2) / 3000;
+            let w = if id % 7 == 0 {
+                format!("W{id}")
+            } else {
+                format!("w{id}")
+            };
+            *naive.entry(w.to_lowercase()).or_default() += 1;
+            text.push_str(&w);
+            text.push(if k % 20 == 19 { '\n' } else { ' ' });
+        }
+        text.push('\n');
+        let p = Parsed::from_pair_bytes(text.as_bytes(), text.as_bytes(), Some(5)).unwrap();
+        let s = p.stats(true).source;
+        assert_eq!(s.tokens, n);
+        assert_eq!(s.types, naive.len() as u64);
+        assert_eq!(
+            s.singletons,
+            naive.values().filter(|&&c| c == 1).count() as u64
+        );
+    }
 
     fn words(s: &SideText, k: usize) -> Vec<String> {
         s.line(k)

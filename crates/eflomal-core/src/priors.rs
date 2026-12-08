@@ -12,6 +12,7 @@
 //!   Without priors none of this exists and the weights are the plain ones bit for bit; with
 //!   all-zero priors they are the same values.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 
@@ -82,9 +83,12 @@ impl DirTable {
         )
     }
 
-    /// Check ids and counts against vocabulary sizes (including NULL).
+    /// Check ids, counts and key order against vocabulary sizes (including NULL).
     pub fn validate(&self, n_src: usize, n_tgt: usize) -> Result<(), String> {
         let ok = |c: f64| (0.0..=MAX_TABLE_COUNT).contains(&c);
+        if !keys_sorted(&self.lex) || !keys_sorted(&self.fert) {
+            return Err("prior table order".to_owned());
+        }
         for &(e, f, c) in &self.lex {
             if e as usize >= n_src || f == NULL || f as usize >= n_tgt || !ok(c) {
                 return Err(format!("invalid lexical prior ({e}, {f}, {c})"));
@@ -102,6 +106,11 @@ impl DirTable {
         }
         Ok(())
     }
+}
+
+/// Whether the records are strictly increasing by their two ids (sorted, keys unique).
+pub(crate) fn keys_sorted(v: &[(u32, u32, f64)]) -> bool {
+    v.windows(2).all(|w| (w[0].0, w[0].1) < (w[1].0, w[1].1))
 }
 
 fn sum_sorted(v: impl IntoIterator<Item = (u32, u32, f64)>) -> Vec<(u32, u32, f64)> {
@@ -141,10 +150,11 @@ impl Interner {
             words: vec![NULL_WORD.to_vec()],
         }
     }
-    fn id(&mut self, w: &[u8]) -> u32 {
-        if w == NULL_WORD {
+    fn id(&mut self, field: &[u8]) -> u32 {
+        if field == NULL_WORD {
             return NULL;
         }
+        let w = field.strip_prefix(&[0u8][..]).unwrap_or(field);
         if let Some(&id) = self.ids.get(w) {
             return id;
         }
@@ -169,15 +179,47 @@ fn parse_count(s: &[u8]) -> Option<f64> {
     (x.is_finite() && (0.0..=MAX_PRIOR_COUNT).contains(&x)).then_some(x)
 }
 
-/// `c` as parts of at most [`MAX_PRIOR_COUNT`] whose sum is `c` (one part when it fits).
+/// `c` (finite, ≥ 0) as parts of at most [`MAX_PRIOR_COUNT`] that the parser sums back to
+/// exactly `c` when it can be (one part when `c` fits): whole limits while more than one limit
+/// is left, then the rest, which is never above the limit; it is moved by a few units in the
+/// last place if the rounded subtraction would not add up to `c` again.
 fn split_count(c: f64) -> Vec<f64> {
-    if c <= MAX_PRIOR_COUNT {
-        return vec![c];
+    let mut parts = Vec::new();
+    let mut sum = 0.0;
+    while c - sum > MAX_PRIOR_COUNT {
+        parts.push(MAX_PRIOR_COUNT);
+        sum += MAX_PRIOR_COUNT;
     }
-    let n = (c / MAX_PRIOR_COUNT).ceil();
-    let mut parts = vec![MAX_PRIOR_COUNT; n as usize - 1];
-    parts.push(c - MAX_PRIOR_COUNT * (n - 1.0));
+    let rest = c - sum;
+    let last = (0..=4u64)
+        .flat_map(|d| {
+            [
+                rest.to_bits().wrapping_add(d),
+                rest.to_bits().wrapping_sub(d),
+            ]
+        })
+        .map(f64::from_bits)
+        .find(|&x| (0.0..=MAX_PRIOR_COUNT).contains(&x) && sum + x == c)
+        .unwrap_or(rest);
+    parts.push(last);
     parts
+}
+
+/// One `LEX` record as written: its two fields and its count.
+type LexRow<'a> = (Cow<'a, [u8]>, Cow<'a, [u8]>, f64);
+
+/// A word as a priors-file field. Id 0 is `<NULL>`. A real word spelled `<NULL>` or starting
+/// with a NUL byte gets one NUL in front, which [`PriorSet::parse`] removes, so that no real word
+/// can be read as NULL.
+fn field(v: &Vocab, id: u32) -> Cow<'_, [u8]> {
+    let w = v.word(id);
+    if id == NULL {
+        Cow::Borrowed(NULL_WORD)
+    } else if w == NULL_WORD || w.first() == Some(&0) {
+        Cow::Owned([&[0u8][..], w].concat())
+    } else {
+        Cow::Borrowed(w)
+    }
 }
 
 fn parse_int<T: std::str::FromStr>(s: &[u8]) -> Option<T> {
@@ -198,7 +240,9 @@ impl PriorSet {
     /// Parse an eflomal priors file: tab-separated `LEX e f c`, `HMMF m c`,
     /// `HMMR m c`, `FERF e n c`, `FERR f n c`. Empty lines are skipped; a trailing CR is
     /// ignored. `LEX` records go to both directions (fwd as λ(e, f), inv as λ(f, e)); `<NULL>`
-    /// as e is fwd's NULL row, as f inv's NULL row. Errors name the 1-based line.
+    /// as e is fwd's NULL row, as f inv's NULL row; a word that starts with a NUL byte has it
+    /// removed (so a real word `<NULL>` is written `\0<NULL>`). Errors name the 1-based line,
+    /// or the record whose summed duplicates pass the limit of a loaded table.
     pub fn parse(text: &[u8]) -> Result<Self, String> {
         let mut src = Interner::new();
         let mut tgt = Interner::new();
@@ -258,12 +302,44 @@ impl PriorSet {
                 _ => return Err(err("unknown record type")),
             }
         }
-        Ok(PriorSet {
+        let set = PriorSet {
             source: src.vocab(),
             target: tgt.vocab(),
             fwd: DirTable::from_records(fl, fj, ff),
             inv: DirTable::from_records(il, ij, iff),
-        })
+        };
+        match set.over_limit() {
+            Some(rec) => Err(format!(
+                "priors: the records of {rec} sum to more than {MAX_TABLE_COUNT:e}"
+            )),
+            None => Ok(set),
+        }
+    }
+
+    /// The first record (as written in a priors file) whose count is outside
+    /// `0 ..= MAX_TABLE_COUNT`, i.e. one a saved model would refuse to load.
+    fn over_limit(&self) -> Option<String> {
+        let bad = |c: f64| !(0.0..=MAX_TABLE_COUNT).contains(&c);
+        let w = |v: &Vocab, id: u32| String::from_utf8_lossy(&field(v, id)).into_owned();
+        let (s, t) = (&self.source, &self.target);
+        let lex = |r: &&(u32, u32, f64)| bad(r.2);
+        if let Some(r) = self.fwd.lex.iter().find(lex) {
+            return Some(format!("LEX {} {}", w(s, r.0), w(t, r.1)));
+        }
+        if let Some(r) = self.inv.lex.iter().find(lex) {
+            return Some(format!("LEX {} {}", w(s, r.1), w(t, r.0)));
+        }
+        for (tag, table) in [("HMMF", &self.fwd), ("HMMR", &self.inv)] {
+            if let Some((m, _)) = table.jump.iter().find(|(_, &c)| bad(c)) {
+                return Some(format!("{tag} {m}"));
+            }
+        }
+        for (tag, table, v) in [("FERF", &self.fwd, s), ("FERR", &self.inv, t)] {
+            if let Some(r) = table.fert.iter().find(lex) {
+                return Some(format!("{tag} {} {}", w(v, r.0), r.1));
+            }
+        }
+        None
     }
 
     /// Write as an eflomal priors file: `LEX` from the forward table (the file has one lexical
@@ -274,44 +350,53 @@ impl PriorSet {
     /// counterpart) is written too, and a count above [`MAX_PRIOR_COUNT`] (records summed when
     /// parsed) is written as several records of at most that count, which the parser sums back:
     /// reading the output gives the same counts. The inverse table's other
-    /// lexical counts cannot be represented (the format has one lexical table).
+    /// lexical counts cannot be represented (the format has one lexical table). Words are
+    /// written as [`PriorSet::parse`] reads them (a real word `<NULL>` with a NUL in front).
+    /// A table with a count the parser would refuse (above the table limit, negative, NaN) is an
+    /// `InvalidData` error and nothing is written.
     pub fn write(&self, w: &mut dyn Write) -> io::Result<()> {
+        if let Some(rec) = self.over_limit() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("the count of {rec} is outside 0 ..= {MAX_TABLE_COUNT:e}"),
+            ));
+        }
         let (s, t) = (&self.source, &self.target);
-        let mut lex: Vec<(&[u8], &[u8], f64)> = self
+        let mut lex: Vec<LexRow> = self
             .fwd
             .lex
             .iter()
-            .map(|&(e, f, c)| (s.word(e), t.word(f), c))
+            .map(|&(e, f, c)| (field(s, e), field(t, f), c))
             .chain(
                 self.inv
                     .lex
                     .iter()
                     .filter(|r| r.0 == NULL)
-                    .map(|&(_, e, c)| (s.word(e), t.word(NULL), c)),
+                    .map(|&(_, e, c)| (field(s, e), field(t, NULL), c)),
             )
             .collect();
-        lex.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+        lex.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
         for (e, f, c) in lex {
             for c in split_count(c) {
                 w.write_all(b"LEX\t")?;
-                w.write_all(e)?;
+                w.write_all(&e)?;
                 w.write_all(b"\t")?;
-                w.write_all(f)?;
+                w.write_all(&f)?;
                 writeln!(w, "\t{c}")?;
             }
         }
         for (tag, table, v) in [(&b"FERF"[..], &self.fwd, s), (b"FERR", &self.inv, t)] {
-            let mut fert: Vec<(&[u8], u32, f64)> = table
+            let mut fert: Vec<(Cow<[u8]>, u32, f64)> = table
                 .fert
                 .iter()
-                .map(|&(e, n, c)| (v.word(e), n, c))
+                .map(|&(e, n, c)| (field(v, e), n, c))
                 .collect();
-            fert.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+            fert.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
             for (e, n, c) in fert {
                 for c in split_count(c) {
                     w.write_all(tag)?;
                     w.write_all(b"\t")?;
-                    w.write_all(e)?;
+                    w.write_all(&e)?;
                     writeln!(w, "\t{n}\t{c}")?;
                 }
             }
@@ -336,7 +421,7 @@ impl PriorSet {
             ("LEXR", &self.inv, &self.target, &self.source),
         ] {
             for &(e, f, c) in &t.lex {
-                m.insert((name.to_owned(), key(ev.word(e), fv.word(f))), c);
+                m.insert((name.to_owned(), key(&field(ev, e), &field(fv, f))), c);
             }
         }
         for (name, t, v) in [
@@ -345,7 +430,7 @@ impl PriorSet {
         ] {
             for &(e, n, c) in &t.fert {
                 m.insert(
-                    (name.to_owned(), key(v.word(e), n.to_string().as_bytes())),
+                    (name.to_owned(), key(&field(v, e), n.to_string().as_bytes())),
                     c,
                 );
             }
@@ -358,9 +443,11 @@ impl PriorSet {
         m
     }
 
-    /// The table of direction `d` in the ids of `bitext`: every word is normalised
-    /// with the bitext's options for its side (lowercasing, stemming; idempotent for words
-    /// that are normalised already) and looked up; records with a word the corpus does not
+    /// The table of direction `d` in the ids of `bitext`: a word the bitext's side has
+    /// verbatim is that word (words of a saved model or of makepriors are normalised already,
+    /// and normalising is not idempotent for every byte string: cutting invalid UTF-8 can leave
+    /// text that lowercases again); any other word is normalised with the bitext's options for
+    /// its side (lowercasing, stemming) and looked up. Records with a word the corpus does not
     /// have are dropped, also from the denominators. Several words may normalise to one.
     pub fn remap(&self, bitext: &Bitext, d: Direction) -> DirTable {
         let o = bitext.options();
@@ -389,8 +476,8 @@ impl PriorSet {
     }
 }
 
-/// For every id of `from`, the id of the same (normalised) word in `to`, or `UNSET`; id 0
-/// (NULL) maps to 0.
+/// For every id of `from`, the id of the same word in `to` (verbatim, else normalised), or
+/// `UNSET`; id 0 (NULL) maps to 0.
 fn map_words(from: &Vocab, to: &Vocab, norm: impl Fn(&[u8]) -> Vec<u8>) -> Vec<u32> {
     let mut index: FxHashMap<&[u8], u32> = FxHashMap::default();
     for id in 1..to.len() as u32 {
@@ -401,8 +488,10 @@ fn map_words(from: &Vocab, to: &Vocab, norm: impl Fn(&[u8]) -> Vec<u8>) -> Vec<u
             if id == NULL {
                 NULL
             } else {
+                let w = from.word(id);
                 index
-                    .get(norm(from.word(id)).as_slice())
+                    .get(w)
+                    .or_else(|| index.get(norm(w).as_slice()))
                     .copied()
                     .unwrap_or(UNSET)
             }
@@ -793,6 +882,242 @@ x y
         }
         assert_eq!(split_count(2e25), [1e25, 1e25]);
         assert_eq!(split_count(3.0), [3.0]);
+    }
+
+    struct TestRng(crate::rng::Draws);
+    impl TestRng {
+        fn new(seed: u64) -> Self {
+            TestRng(crate::rng::Rng::new(seed, crate::rng::Stream::Align).draws(0, 0, 0))
+        }
+        fn next(&mut self) -> u64 {
+            (u64::from(self.0.next_u32()) << 32) | u64::from(self.0.next_u32())
+        }
+    }
+
+    #[test]
+    fn split_counts_stay_within_the_record_limit_and_sum_back() {
+        assert_eq!(split_count(3e25).len(), 3);
+        let mut rng = TestRng::new(0x9E37_79B9_7F4A_7C15);
+        let mut values = vec![
+            1e25,
+            2e25,
+            3e25,
+            1e30,
+            1e25 * (1.0 + f64::EPSILON),
+            0.0,
+            5.0,
+        ];
+        for _ in 0..2000 {
+            let mantissa = 1.0 + (rng.next() >> 11) as f64 / (1u64 << 53) as f64;
+            values.push(mantissa * 10f64.powi((rng.next() % 4) as i32 + 24));
+        }
+        for c in values.into_iter().filter(|&c| c <= MAX_TABLE_COUNT) {
+            let parts = split_count(c);
+            assert!(
+                parts.iter().all(|&p| (0.0..=MAX_PRIOR_COUNT).contains(&p)),
+                "{c:e}"
+            );
+            assert!((parts.iter().sum::<f64>() - c).abs() <= 1e-12 * c, "{c:e}");
+            let text = parts
+                .iter()
+                .map(|p| format!("LEX\ta\tx\t{p}\n"))
+                .collect::<String>();
+            let ps = PriorSet::parse(text.as_bytes()).unwrap_or_else(|e| panic!("{c:e}: {e}"));
+            let got = ps.fwd.lex.first().map_or(0.0, |r| r.2);
+            assert_eq!(got, c, "{c:e}");
+        }
+        let ps = PriorSet::parse(b"LEX\ta\tx\t1e25\nLEX\ta\tx\t1e25\nLEX\ta\tx\t1e25\n").unwrap();
+        let again = PriorSet::parse(text(&ps).as_bytes()).unwrap();
+        assert_eq!(again.fwd.lex, ps.fwd.lex);
+    }
+
+    #[test]
+    fn summed_duplicates_over_the_table_limit_are_refused_by_name() {
+        let ok = PriorSet::parse("LEX\ta\tx\t1e25\n".repeat(99_999).as_bytes()).unwrap();
+        assert!(ok.fwd.validate(2, 2).is_ok());
+        for (rec, name) in [
+            ("LEX\ta\tx\t1e25\n", "LEX a x"),
+            ("LEX\ta\t<NULL>\t1e25\n", "LEX a <NULL>"),
+            ("HMMF\t3\t1e25\n", "HMMF 3"),
+            ("HMMR\t-3\t1e25\n", "HMMR -3"),
+            ("FERF\ta\t2\t1e25\n", "FERF a 2"),
+            ("FERR\tx\t2\t1e25\n", "FERR x 2"),
+        ] {
+            let e = PriorSet::parse(rec.repeat(100_001).as_bytes()).unwrap_err();
+            assert!(e.contains(name) && e.contains("sum"), "{rec:?}: {e}");
+        }
+        let mut ps = PriorSet::parse(b"LEX\ta\tx\t1\n").unwrap();
+        ps.fwd.lex[0].2 = 2e30;
+        let mut out = Vec::new();
+        let e = ps.write(&mut out).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        assert!(out.is_empty() && e.to_string().contains("LEX a x"), "{e}");
+    }
+
+    /// A token spelled `<NULL>` is a word of its own in a priors file and in a model, never
+    /// the NULL row.
+    #[test]
+    fn a_corpus_word_spelled_null_stays_distinct_from_null() {
+        let o = TextOptions {
+            lowercase: false,
+            ..TextOptions::default()
+        };
+        let b = Bitext::from_pair_bytes(b"a <NULL> \0z\n<NULL>\n", b"<NULL> y\nx\n", &o).unwrap();
+        let null_src = (1..b.source.vocab.len() as u32)
+            .find(|&i| b.source.vocab.word(i) == NULL_WORD)
+            .unwrap();
+        assert_ne!(null_src, NULL);
+        let ps = make_priors(&b, b"0-0 1-1\n0-0\n", b"1-0 0-1\n0-0\n").unwrap();
+        assert!(ps.fwd.lex.iter().any(|r| r.0 == null_src));
+        assert!(ps.fwd.fert.iter().any(|r| r.0 == null_src));
+        let written = text(&ps);
+        assert!(written.contains("\0<NULL>"), "{written:?}");
+        assert!(!written.contains("\t<NULL>\t"), "{written:?}");
+        let back = PriorSet::parse(written.as_bytes()).unwrap();
+        assert_eq!(back.word_counts(), ps.word_counts());
+        for d in [Direction::Forward, Direction::Inverse] {
+            assert_eq!(back.remap(&b, d), ps.remap(&b, d), "{d:?}");
+        }
+        assert_eq!(ps.remap(&b, Direction::Forward), ps.fwd);
+        assert_eq!(ps.remap(&b, Direction::Inverse), ps.inv);
+        let mixed =
+            PriorSet::parse(b"LEX\t<NULL>\tx\t1\nLEX\t\0<NULL>\tx\t2\nLEX\t\0\0z\tx\t4\n").unwrap();
+        assert_eq!(mixed.source.word(1), NULL_WORD);
+        assert_eq!(mixed.source.word(2), b"\0z");
+        assert_eq!(mixed.fwd.lex, [(0, 1, 1.0), (1, 1, 2.0), (2, 1, 4.0)]);
+        let m = crate::io::Model {
+            options: crate::io::ModelOptions {
+                model: 2,
+                samplers: 1,
+                hyper: Hyper::default(),
+                seed: 1,
+                text: o.clone(),
+            },
+            source: ps.source.clone(),
+            target: ps.target.clone(),
+            fwd: Some(ps.fwd.clone()),
+            inv: Some(ps.inv.clone()),
+            segmentation: None,
+        };
+        let mut bytes = Vec::new();
+        m.write(&mut bytes).unwrap();
+        let loaded = crate::io::Model::read(&bytes[..], bytes.len() as u64).unwrap();
+        assert_eq!(loaded, m);
+        let set = loaded.prior_set();
+        for d in [Direction::Forward, Direction::Inverse] {
+            assert_eq!(set.remap(&b, d), ps.remap(&b, d), "{d:?}");
+        }
+        assert!(set
+            .remap(&b, Direction::Forward)
+            .lex
+            .iter()
+            .any(|r| r.0 == null_src));
+    }
+
+    /// Words of a saved model or of makepriors are normalised already; whatever bytes the
+    /// corpus has, every one of them is found again by `remap`.
+    #[test]
+    fn remap_finds_every_normalised_word_for_any_bytes() {
+        let pool: &[&[u8]] = &[
+            b"a",
+            b"B",
+            b"z",
+            b"Q",
+            b"7",
+            b"\xc3\x89",
+            b"\xc3\xa9",
+            b"\xff",
+            b"\x80",
+            b"\xc4\xb0",
+            b"\xce\xa3",
+            b"\xce\xc3",
+            b"\xe2\x82",
+            b"\xf0\x9f\x98\x80",
+            b"<",
+            b"NULL",
+            b">",
+        ];
+        let mut rng = TestRng::new(0x1234_5678_9ABC_DEF1);
+        let stems = [None, Some(1), Some(2), Some(3), Some(5)];
+        for round in 0..400 {
+            let token = |rng: &mut TestRng| {
+                let n = 1 + rng.next() % 6;
+                (0..n)
+                    .flat_map(|_| {
+                        pool[(rng.next() % pool.len() as u64) as usize]
+                            .iter()
+                            .copied()
+                    })
+                    .collect::<Vec<u8>>()
+            };
+            let (mut src, mut tgt) = (Vec::new(), Vec::new());
+            for _ in 0..40 {
+                src.extend(token(&mut rng));
+                src.push(b' ');
+                tgt.extend(token(&mut rng));
+                tgt.push(b' ');
+            }
+            src.push(b'\n');
+            tgt.push(b'\n');
+            if round == 0 {
+                src = b"\xffa\xc3\x89 x\n".to_vec();
+                tgt = b"y z\n".to_vec();
+            }
+            let mut o = TextOptions {
+                lowercase: rng.next() % 4 != 0,
+                source_prefix: stems[(rng.next() % 5) as usize],
+                source_suffix: if round == 0 {
+                    Some(2)
+                } else {
+                    stems[(rng.next() % 5) as usize]
+                },
+                target_prefix: stems[(rng.next() % 5) as usize],
+                target_suffix: stems[(rng.next() % 5) as usize],
+                ..TextOptions::default()
+            };
+            if round == 0 {
+                o.lowercase = true;
+                o.source_prefix = None;
+            }
+            let b = Bitext::from_pair_bytes(&src, &tgt, &o).unwrap();
+            let (ns, nt) = (b.source.vocab.len() as u32, b.target.vocab.len() as u32);
+            let lex = |n: u32, m: u32| -> Vec<(u32, u32, f64)> {
+                (1..n.min(m)).map(|i| (i, i, 1.0 + f64::from(i))).collect()
+            };
+            let fert = |n: u32| -> Vec<(u32, u32, f64)> { (1..n).map(|i| (i, 2, 1.0)).collect() };
+            let ps = PriorSet {
+                source: b.source.vocab.clone(),
+                target: b.target.vocab.clone(),
+                fwd: DirTable {
+                    lex: lex(ns, nt),
+                    jump: BTreeMap::new(),
+                    fert: fert(ns),
+                },
+                inv: DirTable {
+                    lex: lex(nt, ns),
+                    jump: BTreeMap::new(),
+                    fert: fert(nt),
+                },
+            };
+            assert_eq!(
+                ps.remap(&b, Direction::Forward),
+                ps.fwd,
+                "round {round} {o:?}"
+            );
+            assert_eq!(
+                ps.remap(&b, Direction::Inverse),
+                ps.inv,
+                "round {round} {o:?}"
+            );
+            let mut file = Vec::new();
+            ps.write(&mut file).unwrap();
+            let back = PriorSet::parse(&file).unwrap();
+            assert_eq!(
+                back.remap(&b, Direction::Forward),
+                ps.fwd,
+                "file, round {round}"
+            );
+        }
     }
 
     #[test]

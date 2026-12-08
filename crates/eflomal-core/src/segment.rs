@@ -134,6 +134,9 @@ pub struct CorpusStats {
     pub lowercase: bool,
     pub source: SideStats,
     pub target: SideStats,
+    /// Line pairs with at least one word on each side (`None`: not recorded, as in a model
+    /// saved before this was).
+    pub both_sides: Option<u64>,
 }
 
 impl CorpusStats {
@@ -544,8 +547,9 @@ fn json_pair(p: (f64, f64)) -> String {
 }
 
 impl Estimate {
-    /// Warnings about the training corpus: no line pairs, or a side without words (training
-    /// on it succeeds but aligns nothing; see `pipeline::corpus_warnings`).
+    /// Warnings about the training corpus: no line pairs, a side without words, or no pair with
+    /// words on both sides (training on it succeeds but aligns nothing; see
+    /// `pipeline::corpus_warnings`).
     pub fn warnings(&self) -> Vec<String> {
         match &self.stats {
             Some(s) if s.lines == 0 => {
@@ -558,6 +562,10 @@ impl Estimate {
                 } else {
                     "target"
                 }
+            )],
+            Some(s) if s.both_sides == Some(0) => vec![format!(
+                "none of the {} line pairs has words on both sides: training would align nothing",
+                s.lines
             )],
             _ => Vec::new(),
         }
@@ -1013,6 +1021,24 @@ mod tests {
             let q = Parsed::from_joined_bytes(j.as_bytes(), Some(3)).stats(true);
             assert_eq!(q, st);
         }
+    }
+
+    #[test]
+    fn estimate_warns_when_no_pair_has_both_sides() {
+        let warn = |text: &str| {
+            let p = Parsed::from_joined_bytes(text.as_bytes(), None);
+            estimate(&p.stats(true), &TextOptions::default(), Segment::Auto).warnings()
+        };
+        let w = warn("a |||\n||| x\n");
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(
+            w[0].contains("both sides") && w[0].contains("2 line pairs"),
+            "{w:?}"
+        );
+        assert_eq!(warn("a ||| x\n"), Vec::<String>::new());
+        assert_eq!(warn("a |||\n||| x\na ||| x\n"), Vec::<String>::new());
+        assert_eq!(warn("a |||\n").len(), 1);
+        assert_eq!(warn("").len(), 1);
     }
 
     #[test]

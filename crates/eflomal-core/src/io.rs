@@ -32,6 +32,12 @@
 //!   ([`crate::segment::Segmentation`]): `u8` origin (0 words, 1 auto, 2 explicit), `u8`
 //!   lowercase, `u64` lines, then source and target `u64` tokens, types, singletons. Only for
 //!   reporting (`estimate`); alignment reads the stemming from `OPTS` alone.
+//! * `pair` (optional, after `segm`; only with it): `u64` line pairs with words on both sides
+//!   of the training corpus (`estimate`'s warning that nothing can be aligned).
+//!
+//! The writer applies every rule the reader checks (options in range, vocabularies without
+//! duplicate words, tables sorted with counts in range, ...): a model that could not be read
+//! back is not written.
 //!
 //! Shared with fastalign revisited: [`ModelError`], [`Direction`], the bounded reader [`Rd`]
 //! (counts from a corrupt header can never make it allocate more than the file holds), the
@@ -46,7 +52,7 @@ use crate::bitext::{TextOptions, MAX_MAX_LEN};
 use crate::corpus::Vocab;
 use crate::model::Hyper;
 use crate::pipeline::Directions;
-use crate::priors::{DirTable, PriorSet};
+use crate::priors::{keys_sorted, DirTable, PriorSet};
 use crate::segment::{CorpusStats, Origin, Segmentation, SideStats};
 
 const MAGIC: &[u8; 8] = b"EFLOMALR";
@@ -268,26 +274,44 @@ pub fn save_framed(
 /// the whole content is written, flushed and synced.
 ///
 /// The temporary file has a name no other writer uses (process id, a per-process counter and the
-/// clock) and is created exclusively (`create_new`), so an unrelated file can never be truncated
-/// or removed, and two simultaneous saves to the same path never share it: the destination ends
-/// up as one complete file. If writing fails, the temporary file is removed and an existing
-/// destination keeps its bytes.
+/// clock; a fixed short length, whatever the destination's name) and is created exclusively
+/// (`create_new`), so an unrelated file can never be truncated or removed, and two simultaneous
+/// saves to the same path never share it: the destination ends up as one complete file. If
+/// writing fails or unwinds (a panic, a cancellation), the temporary file is removed and an
+/// existing destination keeps its bytes.
 pub fn write_atomic<E: From<io::Error>>(
     path: &Path,
     write: impl FnOnce(&mut BufWriter<File>) -> Result<(), E>,
 ) -> Result<(), E> {
     let (tmp, file) = create_temp_sibling(path).map_err(|e| E::from(with_path_io(e, path)))?;
+    let mut guard = TempFile(Some(tmp));
     let mut w = BufWriter::with_capacity(1 << 20, file);
-    let done = write(&mut w).and_then(|()| {
-        let f = w.into_inner().map_err(|e| E::from(e.into_error()))?;
-        f.sync_all()?;
-        drop(f);
-        std::fs::rename(&tmp, path).map_err(|e| E::from(with_path_io(e, path)))
-    });
-    if done.is_err() {
-        let _ = std::fs::remove_file(&tmp);
+    write(&mut w)?;
+    let f = w.into_inner().map_err(|e| E::from(e.into_error()))?;
+    f.sync_all()?;
+    drop(f);
+    std::fs::rename(guard.path(), path).map_err(|e| E::from(with_path_io(e, path)))?;
+    guard.0 = None;
+    Ok(())
+}
+
+/// A temporary file that is removed when this is dropped, unless it was renamed away (`None`).
+struct TempFile(Option<std::path::PathBuf>);
+
+impl TempFile {
+    fn path(&self) -> &Path {
+        self.0
+            .as_deref()
+            .expect("the temporary file is still owned")
     }
-    done
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
 }
 
 /// A new, exclusively created file next to `path` whose name no other writer uses.
@@ -298,21 +322,17 @@ fn create_temp_sibling(path: &Path) -> io::Result<(std::path::PathBuf, File)> {
         Some(d) if !d.as_os_str().is_empty() => d,
         _ => Path::new("."),
     };
-    let name = path
-        .file_name()
+    path.file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "the path has no file name"))?;
     loop {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.subsec_nanos());
-        let mut tmp_name = std::ffi::OsString::from(".");
-        tmp_name.push(name);
-        tmp_name.push(format!(
-            ".{}-{}-{nanos:08x}.tmp",
+        let tmp = dir.join(format!(
+            ".eflomal-{}-{}-{nanos:08x}.tmp",
             std::process::id(),
             COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
-        let tmp = dir.join(tmp_name);
         match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -380,6 +400,70 @@ fn w_f64(w: &mut dyn Write, x: f64) -> io::Result<()> {
     w.write_all(&x.to_bits().to_le_bytes())
 }
 
+/// A vocabulary the reader accepts: at least the NULL id, no word longer than a `u32` length
+/// holds, and no word twice among ids ≥ 1 (a real word may be spelled `<NULL>`: ids, not
+/// spellings, tell it from id 0).
+fn check_vocab(v: &Vocab) -> Result<(), ModelError> {
+    if v.is_empty() {
+        return bad("the model file is corrupt (vocabulary)");
+    }
+    let mut seen = std::collections::HashSet::with_capacity(v.len());
+    for id in 0..v.len() as u32 {
+        let w = v.word(id);
+        if u32::try_from(w.len()).is_err() {
+            return bad("the model file is corrupt (vocabulary)");
+        }
+        if id >= 1 && !seen.insert(w) {
+            return bad("the model file is corrupt (duplicate vocabulary word)");
+        }
+    }
+    Ok(())
+}
+
+/// The option values the reader accepts.
+fn check_options(o: &ModelOptions) -> Result<(), ModelError> {
+    if !(1..=3).contains(&o.model)
+        || !(1..=255).contains(&o.samplers)
+        || o.hyper.validate().is_err()
+        || !(1..=MAX_MAX_LEN).contains(&o.text.max_len)
+    {
+        return bad("the model file is corrupt (options)");
+    }
+    Ok(())
+}
+
+/// Segmentation statistics the reader accepts.
+fn check_segmentation(s: &Segmentation) -> Result<(), ModelError> {
+    let c = &s.stats;
+    if [c.source, c.target]
+        .iter()
+        .any(|x| x.types > x.tokens || x.singletons > x.types)
+        || c.both_sides.is_some_and(|n| n > c.lines)
+    {
+        return bad("the model file is corrupt (segmentation)");
+    }
+    Ok(())
+}
+
+/// The prior tables against the vocabularies (the table of a direction a model lacks is `None`).
+fn check_tables(
+    fwd: &Option<DirTable>,
+    inv: &Option<DirTable>,
+    source: &Vocab,
+    target: &Vocab,
+) -> Result<(), ModelError> {
+    if fwd.is_none() && inv.is_none() {
+        return bad("the model file has no direction");
+    }
+    for (t, a, b) in [(fwd, source, target), (inv, target, source)] {
+        if let Some(t) = t {
+            t.validate(a.len(), b.len())
+                .map_err(|e| ModelError::Format(format!("the model file is corrupt: {e}")))?;
+        }
+    }
+    Ok(())
+}
+
 fn w_vocab(w: &mut dyn Write, v: &Vocab) -> io::Result<()> {
     w_u64(w, v.len() as u64)?;
     for id in 0..v.len() as u32 {
@@ -423,11 +507,9 @@ fn r_vocab<R: Read>(r: &mut Rd<R>) -> Result<Vocab, ModelError> {
         let len = r.u32()?;
         words.push(r.bytes(len as usize)?);
     }
-    let mut seen = std::collections::HashSet::with_capacity(words.len());
-    if !words.iter().skip(1).all(|w| seen.insert(w.as_slice())) {
-        return bad("the model file is corrupt (duplicate vocabulary word)");
-    }
-    Ok(Vocab::from_words(words.iter().map(|w| w.as_slice())))
+    let v = Vocab::from_words(words.iter().map(|w| w.as_slice()));
+    check_vocab(&v)?;
+    Ok(v)
 }
 
 fn le_u32(b: &[u8]) -> u32 {
@@ -448,8 +530,7 @@ fn r_table<R: Read>(r: &mut Rd<R>) -> Result<DirTable, ModelError> {
     let fert = r.vec(n, 16, |b| {
         (le_u32(&b[..4]), le_u32(&b[4..8]), le_f64(&b[8..]))
     })?;
-    let sorted = |v: &[(u32, u32, f64)]| v.windows(2).all(|w| (w[0].0, w[0].1) < (w[1].0, w[1].1));
-    if !sorted(&lex) || !sorted(&fert) || !jump.windows(2).all(|w| w[0].0 < w[1].0) {
+    if !keys_sorted(&lex) || !keys_sorted(&fert) || !jump.windows(2).all(|w| w[0].0 < w[1].0) {
         return bad("the model file is corrupt (prior table order)");
     }
     Ok(DirTable {
@@ -500,12 +581,35 @@ impl Model {
         }
     }
 
+    /// Every rule the reader checks, applied to a model about to be written.
+    fn validate(&self) -> Result<(), ModelError> {
+        check_options(&self.options)?;
+        check_vocab(&self.source)?;
+        check_vocab(&self.target)?;
+        check_tables(&self.fwd, &self.inv, &self.source, &self.target)?;
+        self.segmentation
+            .as_ref()
+            .map_or(Ok(()), check_segmentation)
+    }
+
+    /// Write the model; a model the reader would refuse is an `InvalidData` error and nothing
+    /// is written.
     pub fn write(&self, w: &mut dyn Write) -> io::Result<()> {
+        self.validate().map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("the model cannot be saved, it would not load again: {e}"),
+            )
+        })?;
         write_framed(w, |w| {
             let n = 3
                 + u32::from(self.fwd.is_some())
                 + u32::from(self.inv.is_some())
-                + u32::from(self.segmentation.is_some());
+                + u32::from(self.segmentation.is_some())
+                + u32::from(
+                    self.segmentation
+                        .is_some_and(|s| s.stats.both_sides.is_some()),
+                );
             w_u32(w, n)?;
             w_section(w, b"OPTS", |b| {
                 let o = &self.options;
@@ -556,6 +660,9 @@ impl Model {
                     }
                     Ok(())
                 })?;
+                if let Some(n) = s.stats.both_sides {
+                    w_section(w, b"pair", |b| w_u64(b, n))?;
+                }
             }
             Ok(())
         })
@@ -568,6 +675,7 @@ impl Model {
             let mut opts: Option<(ModelOptions, u8)> = None;
             let (mut src, mut tgt, mut fwd, mut inv) = (None, None, None, None);
             let mut segm = None;
+            let mut pair = None;
             for _ in 0..n {
                 let tag = r.arr::<4>()?;
                 let size = r.u64()?;
@@ -583,6 +691,7 @@ impl Model {
                     b"DFWD" => fwd.is_some(),
                     b"DINV" => inv.is_some(),
                     b"segm" => segm.is_some(),
+                    b"pair" => pair.is_some(),
                     _ => false,
                 };
                 if seen {
@@ -595,6 +704,7 @@ impl Model {
                     b"DFWD" => fwd = Some(r_table(&mut b)?),
                     b"DINV" => inv = Some(r_table(&mut b)?),
                     b"segm" => segm = Some(r_segmentation(&mut b)?),
+                    b"pair" => pair = Some(b.u64()?),
                     t if t[0].is_ascii_lowercase() => continue,
                     t => {
                         return Err(ModelError::Unsupported(format!(
@@ -614,15 +724,13 @@ impl Model {
             if dirs & 1 != u8::from(fwd.is_some()) || (dirs >> 1) != u8::from(inv.is_some()) {
                 return bad("the model file is corrupt (directions)");
             }
-            if fwd.is_none() && inv.is_none() {
-                return bad("the model file has no direction");
-            }
-            for (t, a, b) in [(&fwd, &source, &target), (&inv, &target, &source)] {
-                if let Some(t) = t {
-                    t.validate(a.len(), b.len()).map_err(|e| {
-                        ModelError::Format(format!("the model file is corrupt: {e}"))
-                    })?;
-                }
+            check_tables(&fwd, &inv, &source, &target)?;
+            if let Some(n) = pair {
+                let Some(s) = segm.as_mut() else {
+                    return bad("the model file is corrupt (segmentation)");
+                };
+                s.stats.both_sides = Some(n);
+                check_segmentation(s)?;
             }
             Ok(Model {
                 options,
@@ -686,34 +794,28 @@ fn r_options<R: Read>(r: &mut Rd<R>) -> Result<(ModelOptions, u8), ModelError> {
             _ => return bad("the model file is corrupt (options)"),
         };
     }
-    let max_len = r.u64()?;
+    let max_len = usize::try_from(r.u64()?).unwrap_or(usize::MAX);
     let dirs = r.u8()?;
-    if !(1..=3).contains(&model)
-        || !(1..=255).contains(&samplers)
-        || hyper.validate().is_err()
-        || !(1..=MAX_MAX_LEN as u64).contains(&max_len)
-        || dirs > 3
-    {
+    let options = ModelOptions {
+        model,
+        samplers,
+        hyper,
+        seed,
+        text: TextOptions {
+            lowercase,
+            source_prefix: stems[0],
+            source_suffix: stems[1],
+            target_prefix: stems[2],
+            target_suffix: stems[3],
+            max_len,
+            chunks: None,
+        },
+    };
+    check_options(&options)?;
+    if dirs > 3 {
         return bad("the model file is corrupt (options)");
     }
-    Ok((
-        ModelOptions {
-            model,
-            samplers,
-            hyper,
-            seed,
-            text: TextOptions {
-                lowercase,
-                source_prefix: stems[0],
-                source_suffix: stems[1],
-                target_prefix: stems[2],
-                target_suffix: stems[3],
-                max_len: max_len as usize,
-                chunks: None,
-            },
-        },
-        dirs,
-    ))
+    Ok((options, dirs))
 }
 
 fn r_segmentation<R: Read>(r: &mut Rd<R>) -> Result<Segmentation, ModelError> {
@@ -731,21 +833,18 @@ fn r_segmentation<R: Read>(r: &mut Rd<R>) -> Result<Segmentation, ModelError> {
     let (Some(origin), true) = (origin, lowercase <= 1) else {
         return bad("the model file is corrupt (segmentation)");
     };
-    if sides
-        .iter()
-        .any(|s| s.types > s.tokens || s.singletons > s.types)
-    {
-        return bad("the model file is corrupt (segmentation)");
-    }
-    Ok(Segmentation {
+    let seg = Segmentation {
         origin,
         stats: CorpusStats {
             lines,
             lowercase: lowercase == 1,
             source: sides[0],
             target: sides[1],
+            both_sides: None,
         },
-    })
+    };
+    check_segmentation(&seg)?;
+    Ok(seg)
 }
 
 /// Remove ` ||| score` suffixes from Pharaoh lines (output made with scores), leaving links.
@@ -869,6 +968,7 @@ mod tests {
                         types: 10,
                         singletons: 4,
                     },
+                    both_sides: None,
                 },
             }),
         }
@@ -952,30 +1052,218 @@ mod tests {
     #[test]
     fn duplicate_vocabulary_words_are_refused() {
         let m = toy_model();
-        let read = |m: &Model| {
+        let mut bytes = Vec::new();
+        m.write(&mut bytes).unwrap();
+        // the reader refuses a duplicate word; the writer cannot be made to write one
+        let patched = |tag: &[u8; 4], from: u8, to: u8| {
+            let mut c = bytes.clone();
+            let at = c.windows(4).position(|w| w == tag).unwrap();
+            let word = at
+                + c[at..]
+                    .windows(5)
+                    .position(|w| w == [1, 0, 0, 0, from])
+                    .unwrap();
+            c[word + 4] = to;
+            Model::read(&c[..], c.len() as u64)
+        };
+        assert!(matches!(
+            patched(b"VOCT", b'z', b'x'),
+            Err(ModelError::Format(_))
+        ));
+        assert!(matches!(
+            patched(b"VOCT", b'z', b'y'),
+            Err(ModelError::Format(_))
+        ));
+        assert!(matches!(
+            patched(b"VOCS", b'b', b'a'),
+            Err(ModelError::Format(_))
+        ));
+        assert!(patched(b"VOCT", b'z', b'w').is_ok());
+        let roundtrip = |m: &Model| {
             let mut bytes = Vec::new();
-            m.write(&mut bytes).unwrap();
+            m.write(&mut bytes)?;
             Model::read(&bytes[..], bytes.len() as u64)
         };
         let with_target = |w: &[&str]| Model {
             target: Vocab::from_words(w.iter().map(|x| x.as_bytes())),
             ..m.clone()
         };
-        assert!(matches!(
-            read(&with_target(&["<NULL>", "x", "y", "x"])),
-            Err(ModelError::Format(_))
-        ));
-        assert!(matches!(
-            read(&with_target(&["<NULL>", "x", "y", "y"])),
-            Err(ModelError::Format(_))
-        ));
-        assert!(read(&with_target(&["<NULL>", "x", "<NULL>", "z"])).is_ok());
-        assert!(read(&with_target(&["x", "x", "y", "z"])).is_ok());
+        assert!(roundtrip(&with_target(&["<NULL>", "x", "y", "x"])).is_err());
+        assert!(roundtrip(&with_target(&["<NULL>", "x", "y", "y"])).is_err());
+        assert!(roundtrip(&with_target(&["<NULL>", "x", "<NULL>", "z"])).is_ok());
+        assert!(roundtrip(&with_target(&["x", "x", "y", "z"])).is_ok());
         let dup_source = Model {
             source: Vocab::from_words(["<NULL>", "a", "a"].iter().map(|x| x.as_bytes())),
             ..m.clone()
         };
-        assert!(matches!(read(&dup_source), Err(ModelError::Format(_))));
+        assert!(roundtrip(&dup_source).is_err());
+    }
+
+    #[test]
+    fn pair_section_round_trips_and_is_checked() {
+        let mut m = toy_model();
+        m.segmentation.as_mut().unwrap().stats.both_sides = Some(11);
+        let mut bytes = Vec::new();
+        m.write(&mut bytes).unwrap();
+        assert_eq!(Model::read(&bytes[..], bytes.len() as u64).unwrap(), m);
+        let mut without = toy_model();
+        without.segmentation.as_mut().unwrap().stats.both_sides = None;
+        let mut b0 = Vec::new();
+        without.write(&mut b0).unwrap();
+        assert_eq!(b0.len() + 4 + 8 + 8, bytes.len());
+        // a count above the line count, or a `pair` without `segm`, is corrupt
+        let c = with_section(&b0, b"pair", &13u64.to_le_bytes());
+        assert!(matches!(
+            Model::read(&c[..], c.len() as u64),
+            Err(ModelError::Format(_))
+        ));
+        let c = with_section(&b0, b"pair", &12u64.to_le_bytes());
+        assert_eq!(
+            Model::read(&c[..], c.len() as u64)
+                .unwrap()
+                .segmentation
+                .unwrap()
+                .stats
+                .both_sides,
+            Some(12)
+        );
+        let no_segm = Model {
+            segmentation: None,
+            ..toy_model()
+        };
+        let mut b1 = Vec::new();
+        no_segm.write(&mut b1).unwrap();
+        let c = with_section(&b1, b"pair", &1u64.to_le_bytes());
+        assert!(Model::read(&c[..], c.len() as u64).is_err());
+        let c = with_section(&c, b"pair", &1u64.to_le_bytes());
+        assert!(Model::read(&c[..], c.len() as u64).is_err());
+    }
+
+    /// Whatever the reader rejects, the writer refuses before writing a byte.
+    #[test]
+    fn writer_refuses_what_the_reader_rejects() {
+        let base = toy_model();
+        let with_opts = |f: &dyn Fn(&mut ModelOptions)| {
+            let mut m = base.clone();
+            f(&mut m.options);
+            m
+        };
+        let words = |w: &[&str]| Vocab::from_words(w.iter().map(|x| x.as_bytes()));
+        let mut bad_models: Vec<(&str, Model)> = vec![
+            ("model 0", with_opts(&|o| o.model = 0)),
+            ("model 4", with_opts(&|o| o.model = 4)),
+            ("samplers 0", with_opts(&|o| o.samplers = 0)),
+            ("samplers 256", with_opts(&|o| o.samplers = 256)),
+            ("max_len 0", with_opts(&|o| o.text.max_len = 0)),
+            (
+                "max_len too large",
+                with_opts(&|o| o.text.max_len = MAX_MAX_LEN + 1),
+            ),
+            (
+                "no max_len",
+                with_opts(&|o| o.text.max_len = crate::bitext::NO_MAX_LEN),
+            ),
+            ("NaN alpha", with_opts(&|o| o.hyper.lex_alpha = f64::NAN)),
+        ];
+        bad_models.push((
+            "empty source",
+            Model {
+                source: words(&[]),
+                ..base.clone()
+            },
+        ));
+        bad_models.push((
+            "duplicate target word",
+            Model {
+                target: words(&["<NULL>", "x", "y", "y"]),
+                ..base.clone()
+            },
+        ));
+        bad_models.push((
+            "no direction",
+            Model {
+                fwd: None,
+                inv: None,
+                ..base.clone()
+            },
+        ));
+        let table = |f: &dyn Fn(&mut DirTable)| {
+            let mut t = base.fwd.clone().unwrap();
+            f(&mut t);
+            Model {
+                fwd: Some(t),
+                ..base.clone()
+            }
+        };
+        bad_models.push(("unsorted lex", table(&|t| t.lex.reverse())));
+        bad_models.push(("duplicate lex key", table(&|t| t.lex.push(t.lex[2]))));
+        bad_models.push(("lex id out of range", table(&|t| t.lex.push((9, 9, 1.0)))));
+        bad_models.push(("lex f = NULL", table(&|t| t.lex = vec![(1, 0, 1.0)])));
+        bad_models.push(("count above limit", table(&|t| t.lex[0].2 = 2e30)));
+        bad_models.push(("negative count", table(&|t| t.lex[0].2 = -1.0)));
+        bad_models.push((
+            "NaN jump",
+            table(&|t| {
+                t.jump.insert(7, f64::NAN);
+            }),
+        ));
+        bad_models.push(("fert of NULL", table(&|t| t.fert = vec![(0, 1, 1.0)])));
+        let seg = |f: &dyn Fn(&mut Segmentation)| {
+            let mut m = base.clone();
+            f(m.segmentation.as_mut().unwrap());
+            m
+        };
+        bad_models.push(("types > tokens", seg(&|s| s.stats.source.types = 41)));
+        bad_models.push((
+            "singletons > types",
+            seg(&|s| s.stats.target.singletons = 11),
+        ));
+        bad_models.push(("pairs > lines", seg(&|s| s.stats.both_sides = Some(13))));
+        let dir = tempfile::tempdir().unwrap();
+        for (what, m) in &bad_models {
+            let mut out = Vec::new();
+            let e = m.write(&mut out).expect_err(what);
+            assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{what}");
+            assert!(out.is_empty(), "{what}: bytes were written");
+            let p = dir.path().join("m");
+            assert!(m.save(&p).is_err(), "{what}");
+            assert_eq!(dir_listing(dir.path()), Vec::<String>::new(), "{what}");
+        }
+        // the boundaries the reader accepts are written
+        for m in [
+            with_opts(&|o| o.samplers = 255),
+            with_opts(&|o| o.text.max_len = MAX_MAX_LEN),
+            with_opts(&|o| o.text.max_len = 1),
+        ] {
+            let mut out = Vec::new();
+            m.write(&mut out).unwrap();
+            assert_eq!(Model::read(&out[..], out.len() as u64).unwrap(), m);
+        }
+    }
+
+    #[test]
+    fn write_atomic_removes_its_file_on_unwind_and_keeps_names_short() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("m");
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = write_atomic(&p, |w| -> Result<(), io::Error> {
+                w.write_all(b"partial")?;
+                w.flush()?;
+                panic!("cancelled")
+            });
+        }));
+        assert!(r.is_err());
+        assert_eq!(dir_listing(dir.path()), Vec::<String>::new());
+        // a destination name near the limit of a file name
+        let long = "a".repeat(245);
+        let p = dir.path().join(&long);
+        toy_model().save(&p).unwrap();
+        assert_eq!(Model::load(&p).unwrap(), toy_model());
+        assert_eq!(dir_listing(dir.path()), std::slice::from_ref(&long));
+        let tmp = create_temp_sibling(&p).unwrap();
+        assert!(tmp.0.file_name().unwrap().len() < 64);
+        drop(tmp.1);
+        std::fs::remove_file(&tmp.0).unwrap();
     }
 
     fn dir_listing(d: &Path) -> Vec<String> {

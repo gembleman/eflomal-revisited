@@ -104,9 +104,10 @@ impl fmt::Display for SymError {
 impl std::error::Error for SymError {}
 
 /// Parse one line as atools does: if it contains ` ||| ` only the part after the last one
-/// counts; links are `x-y` separated by spaces. Returns the links sorted by `(x, y)`,
-/// duplicates removed.
+/// counts; links are `x-y` separated by spaces; one trailing CR (a CRLF line end) is ignored.
+/// Returns the links sorted by `(x, y)`, duplicates removed.
 pub fn parse_line(line: &[u8]) -> Option<Vec<Link>> {
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
     let mut start = 0;
     let mut k = 0;
     while k + 5 <= line.len() {
@@ -539,6 +540,26 @@ mod tests {
         assert!(parse_line(b"0-").is_none());
         assert!(parse_line(b"x-1").is_none());
         assert!(parse_line(b"0-1 ||| -3.5").is_none());
+    }
+
+    #[test]
+    fn crlf_lines_are_accepted() {
+        assert_eq!(p("0-1 1-0\r"), vec![(0, 1), (1, 0)]);
+        assert_eq!(p("a b ||| 0-1\r"), vec![(0, 1)]);
+        assert_eq!(p("\r"), vec![]);
+        assert!(parse_line(b"0-1\r\r").is_none());
+        let mut o = Vec::new();
+        symmetrize_text(
+            b"0-0 1-1\r\n\r\n",
+            Some(b"1-1\r\n2-2\r\n"),
+            Method::Union,
+            &mut o,
+        )
+        .unwrap();
+        assert_eq!(o, b"0-0 1-1\n2-2\n");
+        let mut o = Vec::new();
+        symmetrize_text(b"0-1 3-2\r\n", None, Method::Invert, &mut o).unwrap();
+        assert_eq!(o, b"1-0 2-3\n");
     }
 
     #[test]
