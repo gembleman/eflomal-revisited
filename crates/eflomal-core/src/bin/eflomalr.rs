@@ -13,11 +13,11 @@ use std::time::Instant;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use eflomal_core::bitext::{Bitext, Parsed, TextOptions, DEFAULT_MAX_LEN, MAX_MAX_LEN, NO_MAX_LEN};
-use eflomal_core::io::{Direction, Model};
+use eflomal_core::io::{write_atomic, Direction, Model};
 use eflomal_core::model::Hyper;
 use eflomal_core::pipeline::{
-    align, align_fast, corpus_warnings, symmetrize_pharaoh, train, with_threads, AlignConfig,
-    Directions, Progress, TrainConfig, Trained,
+    align, align_config, align_fast, corpus_warnings, mib_to_bytes, symmetrize_pharaoh, train,
+    try_with_threads, AlignConfig, Directions, Progress, TrainConfig, Trained,
 };
 use eflomal_core::priors::{make_priors, PriorSet};
 use eflomal_core::segment::{
@@ -166,10 +166,10 @@ struct SamplingArgs {
     /// sampler and direction, refused above --accumulate-limit).
     #[arg(long)]
     accumulate: bool,
-    /// Memory limit of --accumulate in MB.
+    /// Memory limit of --accumulate in MiB.
     #[arg(
         long,
-        value_name = "MB",
+        value_name = "MiB",
         default_value_t = 4096,
         requires = "accumulate"
     )]
@@ -257,9 +257,10 @@ struct AlignArgs {
     /// grow-diag-final-and; needs a model of both directions); otherwise one direction.
     #[arg(short, long)]
     symmetrize: Option<Method>,
-    /// Which direction to write without --symmetrize.
-    #[arg(long, value_enum, default_value = "fwd")]
-    direction: OneDir,
+    /// Which direction to write without --symmetrize (default: forward, or the only
+    /// direction the model has).
+    #[arg(long, value_enum)]
+    direction: Option<OneDir>,
     /// Append ` ||| score` to each line (not with --fast).
     #[arg(long)]
     scores: bool,
@@ -378,9 +379,49 @@ fn out_file(p: &Path) -> R<BufWriter<File>> {
 }
 
 fn write_file(path: &Path, bytes: &[u8]) -> R<()> {
-    let mut w = out_file(path)?;
-    w.write_all(bytes)?;
-    w.flush()?;
+    write_atomic(path, |w| w.write_all(bytes)).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(())
+}
+
+/// The file a path names, for comparing paths: canonical if it exists, else its directory
+/// canonical and its name.
+fn identity(p: &Path) -> PathBuf {
+    let canon = p.canonicalize().or_else(|e| match (p.parent(), p.file_name()) {
+        (Some(d), Some(n)) => {
+            let d = if d.as_os_str().is_empty() { Path::new(".") } else { d };
+            d.canonicalize().map(|d| d.join(n))
+        }
+        _ => Err(e),
+    });
+    let c = canon.unwrap_or_else(|_| p.to_path_buf());
+    if cfg!(windows) {
+        PathBuf::from(c.to_string_lossy().to_lowercase())
+    } else {
+        c
+    }
+}
+
+/// Refuse an output path that is another output or one of the inputs (`-` is standard input).
+fn refuse_overlap(inputs: &[&Path], outputs: &[(&str, PathBuf)]) -> R<()> {
+    let ins: Vec<(&Path, PathBuf)> = inputs
+        .iter()
+        .filter(|p| **p != Path::new("-"))
+        .map(|&p| (p, identity(p)))
+        .collect();
+    for (k, (what, p)) in outputs.iter().enumerate() {
+        let id = identity(p);
+        if let Some((i, _)) = ins.iter().find(|(_, x)| *x == id) {
+            return Err(format!("the {what} {} is also the input {}", p.display(), i.display()).into());
+        }
+        if let Some((other, q)) = outputs[..k].iter().find(|(_, q)| identity(q) == id) {
+            return Err(format!(
+                "the {what} {} is also the {other} {}",
+                p.display(),
+                q.display()
+            )
+            .into());
+        }
+    }
     Ok(())
 }
 
@@ -508,24 +549,35 @@ fn cmd_train(a: TrainArgs) -> R<()> {
         priors: priors.map(Arc::new),
         keep_model: a.save.is_some(),
         accumulate: a.sampling.accumulate,
-        accumulate_limit: a.sampling.accumulate_limit << 20,
+        accumulate_limit: mib_to_bytes(a.sampling.accumulate_limit)?,
     };
     cfg.validate()?;
-    // a log file is created only for a direction that is trained: a one-direction run never
-    // touches (or removes) the other direction's log of an earlier run
-    let mut logs = [None, None];
-    if let (Some(prefix), true) = (&a.output, a.log) {
+    let mut outputs: Vec<(&str, PathBuf)> = Vec::new();
+    if let Some(prefix) = &a.output {
+        let pharaoh = |name: &str| with_suffix(prefix, &format!(".{name}.pharaoh"));
         for d in dirs.list() {
-            let path = with_suffix(prefix, &format!(".{}.log", d.name()));
-            logs[usize::from(d == Direction::Inverse)] = Some(Mutex::new(out_file(&path)?));
+            outputs.push(("alignment output", pharaoh(d.name())));
+            if a.log {
+                outputs.push(("log", with_suffix(prefix, &format!(".{}.log", d.name()))));
+            }
+        }
+        for (k, m) in a.symmetrize.iter().enumerate() {
+            if !a.symmetrize[..k].contains(m) {
+                outputs.push(("alignment output", pharaoh(m.name())));
+            }
         }
     }
-    let reporter = Reporter {
-        quiet: a.quiet,
-        logs,
-    };
+    if let Some(p) = &a.save {
+        outputs.push(("saved model", p.clone()));
+    }
+    let inputs: Vec<&Path> = [Some(&a.input), a.tgt.as_ref(), a.priors.as_ref()]
+        .into_iter()
+        .flatten()
+        .map(PathBuf::as_path)
+        .collect();
+    refuse_overlap(&inputs, &outputs)?;
     let quiet = a.quiet;
-    let out = with_threads(a.threads, || -> R<Trained> {
+    let out = try_with_threads(a.threads, || -> R<Trained> {
         let t0 = Instant::now();
         let bitext = read_parsed(&a.input, &a.tgt, opts.chunks)?.build_segmented(&opts, segment);
         timing::stop(Phase::Read, timing::enabled().then_some(t0));
@@ -535,7 +587,19 @@ fn cmd_train(a: TrainArgs) -> R<()> {
             eprintln!("{}", choice_line(bitext.options(), s.origin, s.stats.lines));
         }
         warn(&bitext);
+        // a log file is created only once the input is read, and only for a direction that is
+        // trained: a failed run leaves no empty log and a one-direction run never touches (or
+        // removes) the other direction's log of an earlier run
+        let mut logs = [None, None];
+        if let (Some(prefix), true) = (&a.output, a.log) {
+            for d in dirs.list() {
+                let path = with_suffix(prefix, &format!(".{}.log", d.name()));
+                logs[usize::from(d == Direction::Inverse)] = Some(Mutex::new(out_file(&path)?));
+            }
+        }
+        let reporter = Reporter { quiet, logs };
         let out = train(&bitext, &cfg, &|p| reporter.report(p))?;
+        reporter.finish()?;
         if !quiet {
             let it = out.iterations;
             eprintln!(
@@ -547,8 +611,7 @@ fn cmd_train(a: TrainArgs) -> R<()> {
             );
         }
         Ok(out)
-    })?;
-    reporter.finish()?;
+    })??;
     match &a.output {
         None => write_out(
             &None,
@@ -568,8 +631,8 @@ fn cmd_train(a: TrainArgs) -> R<()> {
             if let (Some(f), Some(i)) = (&out.fwd, &out.inv) {
                 for m in &a.symmetrize {
                     let s = timing::time(Phase::Symmetrize, || {
-                        with_threads(a.threads, || symmetrize_pharaoh(f, i, *m))
-                    })?;
+                        try_with_threads(a.threads, || symmetrize_pharaoh(f, i, *m))
+                    })??;
                     timing::time(Phase::Write, || {
                         write_file(&with_suffix(prefix, &format!(".{}.pharaoh", m.name())), &s)
                     })?;
@@ -608,8 +671,10 @@ fn cmd_align(a: AlignArgs) -> R<()> {
     let model = Model::load(model_path).map_err(|e| format!("{}: {e}", model_path.display()))?;
     let directions = match (a.symmetrize, a.direction) {
         (Some(_), _) => Directions::Both,
-        (None, OneDir::Inv) => Directions::Inverse,
-        (None, OneDir::Fwd) => Directions::Forward,
+        (None, Some(OneDir::Inv)) => Directions::Inverse,
+        (None, Some(OneDir::Fwd)) => Directions::Forward,
+        (None, None) if model.directions() == Some(Directions::Inverse) => Directions::Inverse,
+        (None, None) => Directions::Forward,
     };
     if a.symmetrize.is_some() && model.directions() != Some(Directions::Both) {
         return Err("--symmetrize needs a model of both directions".into());
@@ -623,10 +688,16 @@ fn cmd_align(a: AlignArgs) -> R<()> {
         scores: a.scores,
         exact: a.sampling.exact,
         accumulate: a.sampling.accumulate,
-        accumulate_limit: Some(a.sampling.accumulate_limit << 20),
+        accumulate_limit: Some(mib_to_bytes(a.sampling.accumulate_limit)?),
     };
+    align_config(&model, &cfg)?.validate()?;
+    let mut inputs = vec![model_path.as_path(), input.as_path()];
+    inputs.extend(tgt.as_deref());
+    if let Some(o) = &a.output {
+        refuse_overlap(&inputs, &[("output", o.clone())])?;
+    }
     let quiet = a.quiet;
-    let text = with_threads(a.threads, || -> R<Vec<u8>> {
+    let text = try_with_threads(a.threads, || -> R<Vec<u8>> {
         let t0 = Instant::now();
         let bitext = read_bitext(input, &tgt, &model.options.text)?;
         if !quiet {
@@ -654,7 +725,7 @@ fn cmd_align(a: AlignArgs) -> R<()> {
             )?,
             None => out.fwd.or(out.inv).expect("one direction"),
         })
-    })?;
+    })??;
     write_out(&a.output, &text)
 }
 
@@ -685,10 +756,10 @@ fn cmd_makepriors(a: PriorsArgs) -> R<()> {
     } else {
         read_file(&a.reverse_links)?
     };
-    let ps = with_threads(a.threads, || -> R<PriorSet> {
+    let ps = try_with_threads(a.threads, || -> R<PriorSet> {
         let bitext = read_bitext(&a.input, &a.tgt, &opts)?;
         Ok(make_priors(&bitext, &fwd, &rev)?)
-    })?;
+    })??;
     let mut buf = Vec::new();
     ps.write(&mut buf)?;
     write_out(&a.output, &buf)
@@ -696,7 +767,7 @@ fn cmd_makepriors(a: PriorsArgs) -> R<()> {
 
 fn cmd_estimate(a: EstimateArgs) -> R<()> {
     let opts = a.text.options()?;
-    let est = with_threads(a.threads, || -> R<Estimate> {
+    let est = try_with_threads(a.threads, || -> R<Estimate> {
         if let Some(mp) = &a.model {
             let model = Model::load(mp).map_err(|e| format!("{}: {e}", mp.display()))?;
             let mut est = estimate_model(&model.options.text, model.segmentation.as_ref());
@@ -730,7 +801,7 @@ fn cmd_estimate(a: EstimateArgs) -> R<()> {
             ));
         }
         Ok(est)
-    })?;
+    })??;
     let text = if a.json { est.json() } else { est.text() };
     write_out(&a.output, text.as_bytes())
 }

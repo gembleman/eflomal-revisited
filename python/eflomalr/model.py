@@ -710,6 +710,7 @@ def estimate_parameters(
     source_suffix: int | None = None,
     target_prefix: int | None = None,
     target_suffix: int | None = None,
+    max_len: int = DEFAULT_MAX_LEN,
     threads: int = 0,
 ) -> Estimate:
     """Report what :func:`train` would choose for a corpus, and why. Changes nothing.
@@ -728,8 +729,8 @@ def estimate_parameters(
             it (unknown tokens, sentence lengths) and warns when it is far outside it.
         model: A :class:`Model` or the path of a saved one: report its segmentation and compare
             ``src``/``tgt`` with its training corpus.
-        segment, lowercase, source_prefix, source_suffix, target_prefix, target_suffix: As for
-            :func:`train` (ignored with ``model``).
+        segment, lowercase, source_prefix, source_suffix, target_prefix, target_suffix, max_len:
+            As for :func:`train` (ignored with ``model``).
         threads: Worker threads; 0 uses all cores.
 
     Returns:
@@ -740,7 +741,7 @@ def estimate_parameters(
     if align_tgt is not None and align_src is None:
         raise ValueError("align_tgt needs align_src")
     text = _text_options(
-        lowercase, source_prefix, source_suffix, target_prefix, target_suffix, DEFAULT_MAX_LEN
+        lowercase, source_prefix, source_suffix, target_prefix, target_suffix, max_len
     )
     inner = None
     if model is not None:

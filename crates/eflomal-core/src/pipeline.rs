@@ -18,7 +18,7 @@ use rayon::prelude::*;
 use crate::bitext::{Bitext, TextOptions};
 use crate::decode::{decode_parts, join_parts};
 use crate::io::{strip_scores, Direction, Model, ModelOptions};
-use crate::model::{schedule, Hyper, Params};
+use crate::model::{schedule, Hyper, Params, MAX_LENGTH};
 use crate::oracle::{chain_of, fert_counts, jump_counts, Chain, ChainConfig};
 use crate::priors::{link_counts_except, DirPriors, DirTable, PriorSet};
 use crate::rng::{Rng, Stream};
@@ -78,6 +78,15 @@ pub struct TrainConfig {
 
 /// Default [`TrainConfig::accumulate_limit`]: 4 GiB.
 pub const ACCUMULATE_LIMIT: u64 = 4 << 30;
+
+const MIB: f64 = (1u64 << 20) as f64;
+
+/// An `--accumulate-limit` in MiB as bytes; an error if the bytes do not fit a `u64` (MiB at or
+/// above 2^44).
+pub fn mib_to_bytes(mib: u64) -> Result<u64, String> {
+    mib.checked_mul(1 << 20)
+        .ok_or_else(|| format!("accumulate limit must be below 2^44 MiB, got {mib}"))
+}
 
 /// Bytes the `accumulate` buffers of `cfg` need on `bitext`: Σ J · (I + 1) `f32` per chain.
 pub fn accumulate_bytes(bitext: &Bitext, cfg: &TrainConfig) -> u64 {
@@ -144,8 +153,11 @@ impl TrainConfig {
             }
         }
         // 0 is eflomal's minimum schedule (2 iterations of the last model, `-l 0`)
-        if !(self.length.is_finite() && self.length >= 0.0) {
-            return Err(format!("length must be a number >= 0, got {}", self.length));
+        if !(0.0..=MAX_LENGTH).contains(&self.length) {
+            return Err(format!(
+                "length must be a number in 0 ..= {MAX_LENGTH}, got {}",
+                self.length
+            ));
         }
         self.hyper.validate()
     }
@@ -215,10 +227,10 @@ pub fn train(
         let need = accumulate_bytes(bitext, cfg);
         if need > cfg.accumulate_limit {
             return Err(format!(
-                "--accumulate needs {:.0} MB for this corpus, more than the limit of {:.0} MB \
+                "--accumulate needs {:.0} MiB for this corpus, more than the limit of {:.0} MiB \
                  (raise it with --accumulate-limit)",
-                need as f64 / 1e6,
-                cfg.accumulate_limit as f64 / 1e6
+                need as f64 / MIB,
+                cfg.accumulate_limit as f64 / MIB
             ));
         }
     }
@@ -542,12 +554,21 @@ pub fn release_free_memory() {
     }
 }
 
-/// Run `f` on a rayon pool of `threads` threads (0 = all cores: the global pool, or inside a
-/// [`crate::cancel::Scope`] a new pool of that size whose workers see the call's token).
+/// [`try_with_threads`] for callers that treat a pool that cannot be built as fatal.
 pub fn with_threads<T: Send>(threads: usize, f: impl FnOnce() -> T + Send) -> T {
+    try_with_threads(threads, f).unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// Run `f` on a rayon pool of `threads` threads (0 = all cores: the global pool, or inside a
+/// [`crate::cancel::Scope`] a new pool of that size whose workers see the call's token). An
+/// error if the pool cannot be built (`f` does not run).
+pub fn try_with_threads<T: Send>(
+    threads: usize,
+    f: impl FnOnce() -> T + Send,
+) -> Result<T, String> {
     let token = crate::cancel::current();
     if threads == 0 && token.is_none() {
-        return f();
+        return Ok(f());
     }
     // a call with a cancellation scope gets its own pool (0 = rayon's default size), whose
     // workers all see the call's token (crate::cancel)
@@ -557,10 +578,8 @@ pub fn with_threads<T: Send>(threads: usize, f: impl FnOnce() -> T + Send) -> T 
             crate::cancel::set_current(token.clone());
         })
         .build();
-    match built {
-        Ok(pool) => pool.install(f),
-        Err(_) => f(),
-    }
+    let pool = built.map_err(|e| format!("cannot start {threads} worker threads: {e}"))?;
+    Ok(pool.install(f))
 }
 
 #[cfg(test)]
@@ -581,6 +600,24 @@ mod tests {
     #[test]
     fn with_threads_sets_the_pool_size() {
         assert_eq!(with_threads(3, rayon::current_num_threads), 3);
+    }
+
+    #[test]
+    fn length_must_be_finite_and_its_schedule_representable() {
+        for length in [f64::INFINITY, f64::NAN, 1e308, MAX_LENGTH * 2.0, -1.0] {
+            let cfg = TrainConfig {
+                length,
+                ..TrainConfig::default()
+            };
+            assert!(cfg.validate().unwrap_err().contains("length"), "{length}");
+        }
+        for length in [0.0, 1.0, MAX_LENGTH] {
+            let cfg = TrainConfig {
+                length,
+                ..TrainConfig::default()
+            };
+            assert!(cfg.validate().is_ok(), "{length}");
+        }
     }
 
     #[test]

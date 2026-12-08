@@ -194,13 +194,17 @@ impl Params {
 /// eflomal's automatic base iteration count x = max(2, round_half_even(l · 5000 / √K))
 /// (measured).
 pub fn auto_iterations(k: usize, length: f64) -> usize {
+    debug_assert!((0.0..=MAX_LENGTH).contains(&length), "length {length} is not validated");
     let x = (length * 5000.0 / (k.max(1) as f64).sqrt()).round_ties_even();
-    if x.is_finite() && x > 2.0 {
+    if x > 2.0 {
         x as usize
     } else {
         2
     }
 }
+
+/// Largest `--length` (finite): the automatic count of one line, 5000 · length, fits a `u32`.
+pub const MAX_LENGTH: f64 = (u32::MAX / 5000) as f64;
 
 /// Iterations of Model 1, 2 and 3 for `model` ∈ {1, 2, 3}, K lines and the `--length` factor;
 /// `overrides[m]` replaces the automatic count of model m + 1 (our choice: each

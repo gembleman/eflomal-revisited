@@ -239,3 +239,144 @@ def test_cli_contracts_match_native(tmp_path, corpus_files, native_binary):
         )
         outs.append(out.read_bytes())
     assert outs[0] == outs[1] and outs[0].count(b"\n") > 10
+
+
+@pytest.fixture(params=["native", "python"])
+def cli_cmd(request):
+    if request.param == "python":
+        return [sys.executable, "-m", "eflomalr.cli"]
+    return [str(request.getfixturevalue("native_binary"))]
+
+
+def _run(cmd, *args, **kw):
+    return subprocess.run([*cmd, *args], capture_output=True, check=False, **kw)
+
+
+def test_outputs_may_not_overlap_each_other_or_the_input(tmp_path, joined_file, cli_cmd):
+    prefix = tmp_path / "o"
+    for extra, what in (
+        (["--save", f"{prefix}.fwd.pharaoh"], b"saved model"),
+        (["--save", f"{prefix}.inv.pharaoh", "--directions", "inv"], b"saved model"),
+        (["--log", "-s", "union", "--save", f"{prefix}.union.pharaoh"], b"saved model"),
+        (["--log", "--save", f"{prefix}.fwd.log"], b"saved model"),
+    ):
+        r = _run(cli_cmd, "train", str(joined_file), "-o", str(prefix), "-q", *FAST, *extra)
+        assert r.returncode == 1 and what in r.stderr and b"also the" in r.stderr, (extra, r.stderr)
+        assert not list(tmp_path.glob("o.*")), extra
+    own = tmp_path / "in.fwd.log"
+    own.write_bytes(joined_file.read_bytes())
+    before = own.read_bytes()
+    r = _run(cli_cmd, "train", str(own), "-o", str(tmp_path / "in"), "--log", "-q", *FAST)
+    assert r.returncode == 1 and b"also the input" in r.stderr, r.stderr
+    assert own.read_bytes() == before and not list(tmp_path.glob("in.*.pharaoh"))
+    r = _run(cli_cmd, "train", str(joined_file), "-o", str(prefix), "-q", *FAST, "-s", "union",
+             "-s", "union")
+    assert r.returncode == 0, r.stderr
+
+
+def test_failed_run_leaves_no_log(tmp_path, cli_cmd):
+    r = _run(cli_cmd, "train", str(tmp_path / "missing"), "-o", str(tmp_path / "o"), "--log", "-q")
+    assert r.returncode == 1 and not list(tmp_path.glob("o.*"))
+
+
+@pytest.mark.parametrize(
+    "extra, message",
+    [
+        (["--accumulate", "--accumulate-limit", str(1 << 44)], b"accumulate"),
+        (["-l", "1e308"], b"length"),
+        (["-l", "inf"], b"length"),
+        (["-l", "nan"], b"length"),
+    ],
+)
+def test_out_of_range_numbers_are_refused(tmp_path, joined_file, cli_cmd, extra, message):
+    r = _run(cli_cmd, "train", str(joined_file), "-o", str(tmp_path / "o"), "-q", *extra)
+    assert r.returncode == 1 and message in r.stderr.lower(), r.stderr
+    assert not list(tmp_path.glob("o.*"))
+
+
+def test_accumulate_limit_message_uses_mebibytes(tmp_path, joined_file, cli_cmd):
+    r = _run(cli_cmd, "train", str(joined_file), "-o", str(tmp_path / "o"), "-q", "--accumulate",
+             "--accumulate-limit", "0")
+    assert r.returncode == 1 and b"MiB" in r.stderr and b" MB" not in r.stderr, r.stderr
+
+
+def test_align_options_are_validated_on_every_path(tmp_path, joined_file, cli_cmd):
+    model = tmp_path / "m"
+    assert _run(cli_cmd, "train", str(joined_file), "--save", str(model), "-o", str(tmp_path / "o"),
+                "-q", *FAST).returncode == 0
+    for extra in (["--fast", "--samplers", "0"], ["--samplers", "0"], ["--fast", "-l", "1e308"]):
+        r = _run(cli_cmd, "align", str(model), str(joined_file), "-q", *extra)
+        assert r.returncode != 0 and r.stdout == b"" and b"error" in r.stderr, (extra, r.stderr)
+
+
+def test_align_defaults_to_the_direction_the_model_has(tmp_path, joined_file, cli_cmd):
+    model = tmp_path / "m"
+    assert _run(cli_cmd, "train", str(joined_file), "--directions", "inv", "--save", str(model),
+                "-o", str(tmp_path / "o"), "-q", *FAST).returncode == 0
+    want = eflomalr.Model.load(model).align_many(joined_file, direction="inv").to_bytes()
+    for extra in ([], ["--fast"]):
+        r = _run(cli_cmd, "align", str(model), str(joined_file), "-q", *extra)
+        assert r.returncode == 0 and r.stdout.count(b"\n") == 400, (extra, r.stderr)
+        if not extra:
+            assert r.stdout == want
+    r = _run(cli_cmd, "align", str(model), str(joined_file), "-q", "--direction", "fwd")
+    assert r.returncode == 1 and b"inverse" in r.stderr or b"inv" in r.stderr
+
+
+def test_align_output_may_not_be_an_input(tmp_path, joined_file, cli_cmd):
+    model = tmp_path / "m"
+    assert _run(cli_cmd, "train", str(joined_file), "--save", str(model), "-o", str(tmp_path / "o"),
+                "-q", *FAST).returncode == 0
+    before = joined_file.read_bytes()
+    r = _run(cli_cmd, "align", str(model), str(joined_file), "-q", "-o", str(joined_file))
+    assert r.returncode == 1 and b"also the input" in r.stderr
+    assert joined_file.read_bytes() == before
+
+
+def test_estimate_passes_max_len(joined_file, tmp_path, cli_cmd):
+    long = tmp_path / "long"
+    long.write_bytes(b"a b c d e ||| x y z\na ||| x\n")
+    default = eflomalr.estimate_parameters(long)
+    short = eflomalr.estimate_parameters(long, max_len=3)
+    assert default.to_json() != short.to_json()
+    r = _run(cli_cmd, "estimate", str(long), "--max-len", "3", "--json")
+    assert r.returncode == 0 and r.stdout.decode().strip() == short.to_json().strip()
+    with pytest.raises(ValueError, match="max_len"):
+        eflomalr.estimate_parameters(long, max_len=0)
+
+
+def test_alignments_slice_with_a_huge_step(model):
+    al = model.alignments()
+    assert al[1 : len(al) : sys.maxsize] == [al[1]]
+    assert al[::sys.maxsize] == [al[0]]
+    assert al[-1::-sys.maxsize] == [al[-1]]
+    assert al[len(al) - 1 :: sys.maxsize] == [al[-1]]
+
+
+def test_alignment_files_are_replaced_atomically(tmp_path, model):
+    out = tmp_path / "al.pharaoh"
+    out.write_bytes(b"old\n")
+    model.write_alignments(out)
+    assert out.read_bytes() == model.alignments().to_bytes()
+    assert [p.name for p in tmp_path.iterdir()] == ["al.pharaoh"]
+
+
+def test_closed_stdout_is_a_broken_pipe(monkeypatch):
+    from eflomalr import cli
+
+    class Closed:
+        def flush(self):
+            pass
+
+        class buffer:
+            @staticmethod
+            def write(data):
+                raise OSError(22, "Invalid argument")
+
+            @staticmethod
+            def flush():
+                pass
+
+    monkeypatch.setattr(sys, "stdout", Closed)
+    with pytest.raises(BrokenPipeError):
+        cli._write_bytes(None, b"x\n")

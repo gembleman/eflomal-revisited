@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
-NATIVE = ROOT / "target" / "release" / "eflomalr"
+NATIVE = ROOT / "target" / "release" / ("eflomalr.exe" if os.name == "nt" else "eflomalr")
 
 
 # Tests write and read text files; make that independent of the platform: UTF-8 and "\n" line

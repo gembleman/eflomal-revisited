@@ -478,6 +478,11 @@ impl<'a> LocalDict<'a> {
 }
 
 fn process_chunk<'a>(input: &ChunkInput<'a>, opts: &LoadOptions) -> ChunkOut<'a> {
+    let poll = |k: usize| {
+        if k % CANCEL_POLL_LINES == 0 {
+            crate::cancel::check();
+        }
+    };
     let mut dict = LocalDict::new();
     let mut out = ChunkOut {
         words: Vec::new(),
@@ -548,13 +553,15 @@ fn process_chunk<'a>(input: &ChunkInput<'a>, opts: &LoadOptions) -> ChunkOut<'a>
     };
     match *input {
         ChunkInput::Joined(text) => {
-            for line in lines(text) {
+            for (k, line) in lines(text).enumerate() {
+                poll(k);
                 handle(&[line], &mut out, &mut dict);
             }
         }
         ChunkInput::Pair(a, b) => {
             let mut lb = lines(b);
-            for la in lines(a) {
+            for (k, la) in lines(a).enumerate() {
+                poll(k);
                 let lb = lb.next().unwrap_or(&[]);
                 handle(&[la, lb], &mut out, &mut dict);
             }
@@ -589,6 +596,9 @@ fn lines(text: &[u8]) -> impl Iterator<Item = &[u8]> {
 // ------------------------------------------------------------------------------------------
 // Merge
 
+/// Lines (or items) between two looks at the cancellation token while a corpus is read.
+pub(crate) const CANCEL_POLL_LINES: usize = 4096;
+
 fn build(chunks: Vec<ChunkInput>, opts: &LoadOptions) -> Corpus {
     let outs: Vec<ChunkOut> = chunks.par_iter().map(|c| process_chunk(c, opts)).collect();
 
@@ -600,6 +610,7 @@ fn build(chunks: Vec<ChunkInput>, opts: &LoadOptions) -> Corpus {
     let remaps: Vec<Vec<u32>> = outs
         .iter()
         .map(|o| {
+            crate::cancel::check();
             let mut r = Vec::with_capacity(o.words.len() + 2);
             r.push(NULL_ID);
             r.push(SEP_ID);
