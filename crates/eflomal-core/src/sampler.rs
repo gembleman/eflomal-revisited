@@ -298,8 +298,8 @@ impl Counts for Overlaid<'_> {
             - u32::from(b == self.jb[1])
     }
     #[inline]
-    fn jump_total(&self) -> u32 {
-        self.jump.total().wrapping_add_signed(self.ov.jump_total) - self.n_jumps
+    fn jump_total(&self) -> u64 {
+        self.jump.total().wrapping_add_signed(i64::from(self.ov.jump_total)) - u64::from(self.n_jumps)
     }
     #[inline(always)]
     fn jump_term(&self, m: i32, _alpha: f32) -> f32 {
@@ -569,7 +569,7 @@ fn sample_sentence(sh: &Shared<'_>, k: usize, a: &mut [u16], blk: &mut Block, ac
         if model >= 2 {
             jt.restore();
         }
-        let pick = draw_cumulative(w, d.next_f32());
+        let pick = draw_cumulative(w, d.next_open_unit());
         let new = if pick == i_len { EPS } else { pick as u16 };
         if model >= 3 && new != EPS {
             phi[pick] += 1;
@@ -1329,6 +1329,23 @@ mod tests {
         Bitext::from_pair_bytes(&src, &tgt, &TextOptions::default()).unwrap()
     }
 
+    fn noisy(n: u32) -> Bitext {
+        let word = |k: u32, i: u32, m: u32| ((k.wrapping_mul(2_654_435_761) ^ i.wrapping_mul(40_503)) >> 7 & 0xff) % m;
+        let mut src = Vec::new();
+        let mut tgt = Vec::new();
+        for k in 0..n {
+            for i in 0..2 + k % 6 {
+                src.extend_from_slice(format!("s{} ", word(k, i, 12)).as_bytes());
+            }
+            for i in 0..2 + k % 5 {
+                tgt.extend_from_slice(format!("t{} ", word(k, i + 100, 12)).as_bytes());
+            }
+            src.push(b'\n');
+            tgt.push(b'\n');
+        }
+        Bitext::from_pair_bytes(&src, &tgt, &TextOptions::default()).unwrap()
+    }
+
     fn cfg(iters: [usize; 3], sampler: u32) -> ChainConfig {
         ChainConfig {
             seed: 11,
@@ -1418,8 +1435,11 @@ mod tests {
             assert!(same_chain(&o, &one), "{t} threads");
         }
         // and it is a different chain from the exact one
-        let exact = oracle::run_chain(&v, &cfg([2, 2, 2], 0), &|_| {});
-        assert_ne!(exact.align, one.align);
+        let nb = noisy(1500);
+        let nv = nb.view(Direction::Forward);
+        let blocked = run_chain(&nv, &cfg([2, 2, 2], 0), l, &|_| {});
+        let exact = oracle::run_chain(&nv, &cfg([2, 2, 2], 0), &|_| {});
+        assert_ne!(exact.align, blocked.align);
     }
 
     #[test]

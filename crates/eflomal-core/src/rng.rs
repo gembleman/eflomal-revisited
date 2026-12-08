@@ -130,6 +130,12 @@ impl Draws {
         u32_to_f32(self.next_u32())
     }
 
+    /// Uniform in (0, 1) at the midpoints of 2^32 cells: never 0 or 1, one `u32`.
+    #[inline]
+    pub fn next_open_unit(&mut self) -> f64 {
+        (f64::from(self.next_u32()) + 0.5) * (1.0 / (1u64 << 32) as f64)
+    }
+
     /// Uniform in [0, 1) with 53 random bits (two `u32`).
     #[inline]
     pub fn next_f64(&mut self) -> f64 {
@@ -194,18 +200,19 @@ pub fn u32_to_f32(x: u32) -> f32 {
 }
 
 /// Categorical draw from cumulative weights `cum` (non-decreasing, `cum[k]` = sum of the
-/// weights of candidates 0 … k) with a uniform `u` in [0, 1): the first k with
-/// `cum[k] > u · cum[last]`. If rounding leaves none, the last candidate with non-zero weight
+/// weights of candidates 0 … k) with a uniform `u` in (0, 1) ([`Draws::next_open_unit`]): the
+/// first k with `cum[k] > u · cum[last]`; w / total is the probability of a candidate to within
+/// 2^-32, and u is never 0, so a candidate lighter than 2^-33 of the total is never picked. If rounding leaves none, the last candidate with non-zero weight
 ///. `cum` must be non-empty with a positive total.
 #[inline]
-pub fn draw_cumulative(cum: &[f32], u: f32) -> usize {
+pub fn draw_cumulative(cum: &[f32], u: f64) -> usize {
     let n = cum.len();
     debug_assert!(n > 0);
     let total = cum[n - 1];
-    let r = u * total;
+    let r = u * f64::from(total);
     // Linear scan: sentences are short and this is what the sampler does per token.
     for (k, &s) in cum.iter().enumerate() {
-        if s > r {
+        if f64::from(s) > r {
             return k;
         }
     }
@@ -340,7 +347,7 @@ mod tests {
         let mut counts = vec![0u64; w.len()];
         let mut d = r.draws(0, 1, 0);
         for _ in 0..n {
-            counts[draw_cumulative(&cum, d.next_f32())] += 1;
+            counts[draw_cumulative(&cum, d.next_open_unit())] += 1;
         }
         assert_eq!(counts[1], 0);
         assert_eq!(counts[5], 0);
@@ -357,11 +364,13 @@ mod tests {
 
     #[test]
     fn categorical_draw_edges() {
-        // u = 0 picks the first candidate with non-zero weight.
-        assert_eq!(draw_cumulative(&[0.0, 0.0, 1.0, 2.0], 0.0), 2);
-        // u just below 1 picks the last non-zero candidate.
-        let u_max = u32_to_f32(u32::MAX);
-        assert_eq!(draw_cumulative(&[1.0, 2.0, 3.0, 3.0], u_max), 2);
+        let (lo, hi) = (0.5 / 4294967296.0, 1.0 - 0.5 / 4294967296.0);
+        // the smallest u picks the first candidate with non-zero weight.
+        assert_eq!(draw_cumulative(&[0.0, 0.0, 1.0, 2.0], lo), 2);
+        // a candidate of weight 4e-25 is not picked by the smallest u (it was with u = 0).
+        assert_eq!(draw_cumulative(&[4e-25, 1.0, 2.0], lo), 1);
+        // the largest u picks the last non-zero candidate.
+        assert_eq!(draw_cumulative(&[1.0, 2.0, 3.0, 3.0], hi), 2);
         // Rounding that leaves no cum[k] > r falls back to the last non-zero weight.
         assert_eq!(last_nonzero(&[1.0, 1.0, 2.0, 2.0]), 2);
         assert_eq!(draw_cumulative(&[5.0], 0.999), 0);

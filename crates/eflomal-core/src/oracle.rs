@@ -162,6 +162,9 @@ pub fn lex_counts(view: &View<'_>, align: &[u16]) -> LexCounts {
     let mut lex = LexCounts::new(view.src.n_types(), view.tgt.n_types());
     for k in 0..view.len() {
         let (src, tgt) = view.pair(k);
+        if src.is_empty() {
+            continue;
+        }
         for (&f, &a) in tgt.iter().zip(&align[off[k]..off[k + 1]]) {
             let e = if a == EPS { NULL } else { src[a as usize] };
             lex.inc(e, f);
@@ -171,9 +174,9 @@ pub fn lex_counts(view: &View<'_>, align: &[u16]) -> LexCounts {
 }
 
 /// The jumps of one sentence's alignment: from −1 through the non-NULL positions
-/// to I; nothing if J = 0.
+/// to I; nothing if J = 0 or I = 0.
 pub fn sentence_jumps(i_len: usize, a: &[u16], mut f: impl FnMut(i32)) {
-    if a.is_empty() {
+    if a.is_empty() || i_len == 0 {
         return;
     }
     let mut prev = -1i32;
@@ -198,13 +201,17 @@ pub fn jump_counts(view: &View<'_>, align: &[u16]) -> JumpCounts {
     jump
 }
 
-/// Fertility counts c″(e, n) of an alignment (every source token, fertility 0 included).
+/// Fertility counts c″(e, n) of an alignment (every source token of a pair with both sides
+/// non-empty, fertility 0 included).
 pub fn fert_counts(view: &View<'_>, align: &[u16]) -> FertCounts {
     let off = view.tgt.offsets();
     let mut fc = FertCounts::new(view.src.n_types());
     let mut phi = Vec::new();
     for k in 0..view.len() {
         let src = view.src.line(k);
+        if off[k] == off[k + 1] {
+            continue;
+        }
         sentence_fertility(src.len(), &align[off[k]..off[k + 1]], &mut phi);
         for (&e, &n) in src.iter().zip(&phi) {
             fc.inc(e, usize::from(n));
@@ -339,7 +346,7 @@ fn sweep(
             finish_weights(&mut s.w, acc, |w| {
                 rescue_weights(&c, p, model, &tok, w);
             });
-            let u = d.next_f32();
+            let u = d.next_open_unit();
             let pick = draw_cumulative(&s.w, u);
             // add back
             if pick == i_len {
@@ -489,6 +496,32 @@ mod tests {
     }
 
     #[test]
+    fn empty_sides_contribute_nothing() {
+        let one = Bitext::from_pair_bytes(b"a\n", b"x\n", &TextOptions::default()).unwrap();
+        let pad = Bitext::from_pair_bytes(
+            b"a\n\n\n\n\na\n",
+            b"x\nx\nx\nx\nx\n\n",
+            &TextOptions::default(),
+        )
+        .unwrap();
+        for dir in [Direction::Forward, Direction::Inverse] {
+            let (v1, v2) = (one.view(dir), pad.view(dir));
+            assert_eq!(v1.len(), 1);
+            for iters in [[3, 0, 0], [1, 3, 0], [1, 1, 3]] {
+                let (a, b) = (
+                    run_chain(&v1, &cfg(iters), &|_| {}),
+                    run_chain(&v2, &cfg(iters), &|_| {}),
+                );
+                let n = v1.tgt.n_tokens();
+                assert_eq!(a.align[..], b.align[..n], "{dir:?} {iters:?}");
+                assert!(a.lex.same_counts(&b.lex), "{dir:?} {iters:?}");
+                assert_eq!(a.jump, b.jump, "{dir:?} {iters:?}");
+                assert_eq!(a.ratio, b.ratio, "{dir:?} {iters:?}");
+            }
+        }
+    }
+
+    #[test]
     fn chains_are_reproducible_and_seeded() {
         let b = toy();
         let v = b.view(Direction::Forward);
@@ -513,7 +546,10 @@ mod tests {
         assert_eq!(got, [2, -1, 2, 1]);
         got.clear();
         sentence_jumps(0, &[EPS, EPS], |m| got.push(m));
-        assert_eq!(got, [1]);
+        assert!(got.is_empty());
+        sentence_jumps(2, &[EPS, EPS], |m| got.push(m));
+        assert_eq!(got, [3]);
+        got.clear();
         got.clear();
         sentence_jumps(4, &[], |m| got.push(m));
         assert!(got.is_empty());

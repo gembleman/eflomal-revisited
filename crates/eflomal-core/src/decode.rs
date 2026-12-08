@@ -49,8 +49,8 @@ impl Counts for Without<'_> {
         self.jump.buckets()[b] - u32::from(b == self.jb[0]) - u32::from(b == self.jb[1])
     }
     #[inline]
-    fn jump_total(&self) -> u32 {
-        self.jump.total() - self.n_jumps
+    fn jump_total(&self) -> u64 {
+        self.jump.total() - u64::from(self.n_jumps)
     }
     #[inline(always)]
     fn jump_term(&self, m: i32, _alpha: f32) -> f32 {
@@ -228,7 +228,7 @@ fn decode_sentence(
     let i_len = src.len();
     sc.links.clear();
     let mut score = 0.0f64;
-    if !tgt.is_empty() {
+    if !tgt.is_empty() && i_len > 0 {
         sc.acc.resize(i_len + 1, 0.0);
         sc.w.resize(i_len + 1, 0.0);
         sc.phi.resize(chains.len(), Vec::new());
@@ -554,14 +554,13 @@ mod tests {
             let text = decode(&v, &chains, &p, 3, 3, true);
             let lines: Vec<&[u8]> = text.split(|&c| c == b'\n').collect();
             assert_eq!(lines.len(), 5, "{}", String::from_utf8_lossy(&text));
-            // the pair with an empty target side has score 0; the one with an empty source
-            // side has no links but a score
+            // a pair with an empty side contributes nothing: no links and score 0
             let (empty_tgt, empty_src) = match dir {
                 Direction::Forward => (3, 1),
                 Direction::Inverse => (1, 3),
             };
             assert_eq!(lines[empty_tgt], b" ||| 0");
-            assert!(lines[empty_src].starts_with(b" ||| ") && lines[empty_src].len() > 6);
+            assert_eq!(lines[empty_src], b" ||| 0");
             // links are within bounds and in source-target order
             for (k, l) in lines[..4].iter().enumerate() {
                 let body = &l[..l.windows(5).position(|w| w == b" ||| ").unwrap()];

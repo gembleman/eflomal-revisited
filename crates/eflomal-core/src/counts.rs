@@ -557,7 +557,7 @@ impl SentenceGather {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JumpCounts {
     d: [u32; JUMP_BUCKETS],
-    total: u32,
+    total: u64,
 }
 
 impl Default for JumpCounts {
@@ -583,7 +583,7 @@ impl JumpCounts {
     }
 
     #[inline]
-    pub fn total(&self) -> u32 {
+    pub fn total(&self) -> u64 {
         self.total
     }
 
@@ -606,7 +606,10 @@ impl JumpCounts {
     pub fn add(&mut self, m: i32, delta: i32) {
         let b = &mut self.d[Self::bucket(m)];
         *b = check_count(i64::from(*b) + i64::from(delta), m as u32);
-        self.total = check_count(i64::from(self.total) + i64::from(delta), m as u32);
+        self.total = self
+            .total
+            .checked_add_signed(i64::from(delta))
+            .unwrap_or_else(|| panic!("jump total out of range: {} + {delta}", self.total));
     }
 
     pub fn clear(&mut self) {
@@ -906,6 +909,18 @@ mod tests {
         assert_eq!(JumpCounts::bucket(-64), 0);
         assert_eq!(JumpCounts::bucket(0), 64);
         assert_eq!(JumpCounts::bucket(64), JUMP_BUCKETS - 1);
+    }
+
+    #[test]
+    fn jump_total_exceeds_u32() {
+        let mut j = JumpCounts::default();
+        for m in [-1, 0, 1] {
+            j.add(m, i32::MAX);
+        }
+        assert_eq!(j.total(), 3 * i32::MAX as u64);
+        assert!(j.total() > u64::from(u32::MAX));
+        j.dec(0);
+        assert_eq!(j.total(), 3 * i32::MAX as u64 - 1);
     }
 
     #[test]
