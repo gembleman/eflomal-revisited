@@ -399,7 +399,10 @@ fn sentence_with<E: Emission>(
     s.th.clear();
     s.th.resize(w, 0.0);
     let theta_of = |th: &mut [f64], f: u32| {
-        for (x, e) in th.iter_mut().zip(src.iter().copied().chain(std::iter::once(NULL))) {
+        for (x, e) in th
+            .iter_mut()
+            .zip(src.iter().copied().chain(std::iter::once(NULL)))
+        {
             *x = p.theta(e, f);
         }
     };
@@ -432,7 +435,8 @@ fn sentence_with<E: Emission>(
     }
     // backward, with the posterior of each token on the fly
     s.bwd.clear();
-    s.bwd.extend((0..w).map(|pi| psi(i_len as i32 - (pi as i32 - 1))));
+    s.bwd
+        .extend((0..w).map(|pi| psi(i_len as i32 - (pi as i32 - 1))));
     normalize(&mut s.bwd);
     s.bprev.clear();
     s.bprev.resize(w, 0.0);

@@ -603,7 +603,7 @@ impl Estimate {
             o,
             "  \"segmentation\": {{\"segment\": {}, \"origin\": {}, \"from_model\": {}, \
              \"source_prefix\": {}, \"source_suffix\": {}, \"target_prefix\": {}, \
-             \"target_suffix\": {}, \"lowercase\": {}, \"auto_prefix\": {}, \"rule_fired\": {}, \
+             \"target_suffix\": {}, \"lowercase\": {}, \"max_len\": {}, \"auto_prefix\": {}, \"rule_fired\": {}, \
              \"rule\": {}, \"thresholds\": [{}], \"prefixes\": [{}]}},",
             self.segment.map_or("null".into(), |s| json_str(s.name())),
             self.origin.map_or("null".into(), |s| json_str(s.name())),
@@ -613,6 +613,7 @@ impl Estimate {
             json_opt(t.target_prefix),
             json_opt(t.target_suffix),
             t.lowercase,
+            t.max_len,
             json_opt(self.auto_prefix()),
             self.rule().map_or("null".into(), |r| json_str(&r)),
             json_str(&rule_description()),
@@ -761,6 +762,11 @@ impl Estimate {
         }
         o.push('\n');
         let _ = writeln!(o, "Segmentation: {}", stems_text(&self.text));
+        let _ = writeln!(
+            o,
+            "  pairs with more than {} tokens on a side are skipped in training",
+            self.text.max_len
+        );
         match (self.origin, &self.stats) {
             (Some(Origin::Auto), Some(s)) => {
                 let _ = writeln!(o, "  chosen by the auto rule: {}", rule_fired(s.lines));

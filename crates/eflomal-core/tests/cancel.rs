@@ -12,8 +12,14 @@ static FLAG: Mutex<()> = Mutex::new(());
 fn reading_a_corpus_polls_the_cancellation_flag() {
     let _one = FLAG.lock().unwrap_or_else(|e| e.into_inner());
     let text: String = (0..20_000)
-        .map(|k| format!("a{} b ||| x y{}
-", k % 7, k % 5))
+        .map(|k| {
+            format!(
+                "a{} b ||| x y{}
+",
+                k % 7,
+                k % 5
+            )
+        })
         .collect();
     cancel::request();
     let parsed = std::panic::catch_unwind(|| {

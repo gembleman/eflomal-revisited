@@ -86,14 +86,16 @@ def test_failed_save_keeps_destination(tmp_path, model):
     path = tmp_path / "m"
     model.save(path)
     before = path.read_bytes()
-    ro = tmp_path / "ro"
-    ro.mkdir()
-    (ro / "m").write_bytes(before)
-    ro.chmod(0o500)  # the temporary file cannot be created: the save fails before any write
-    try:
-        with pytest.raises(OSError):
-            model.save(ro / "m")
-    finally:
-        ro.chmod(0o700)
-    assert (ro / "m").read_bytes() == before
-    assert _listing(ro) == ["m"]
+    blocker = tmp_path / "blocker"
+    blocker.write_bytes(before)
+    with pytest.raises(OSError):
+        model.save(blocker / "m")
+    assert blocker.read_bytes() == before
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    (dest / "keep").write_bytes(before)
+    with pytest.raises(OSError):
+        model.save(dest)
+    assert dest.is_dir() and _listing(dest) == ["keep"]
+    assert (dest / "keep").read_bytes() == before
+    assert _listing(tmp_path) == ["blocker", "dest", "m"]

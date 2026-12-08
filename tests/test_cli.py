@@ -392,6 +392,6 @@ def test_closed_stdout_is_a_broken_pipe(monkeypatch):
             def flush():
                 pass
 
-    monkeypatch.setattr(sys, "stdout", Closed)
+    monkeypatch.setattr(sys, "stdout", Closed())
     with pytest.raises(BrokenPipeError):
         cli._write_bytes(None, b"x\n")

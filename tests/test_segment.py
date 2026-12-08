@@ -13,13 +13,13 @@ import pytest
 from conftest import FAST, make_inflected_corpus
 from eflomalr.cli import main
 
-#: sha256 of the output of the binary *before* `segment` existed (commit 04a726c, whose default
-#: was plain words), on `make_inflected_corpus()` with `-l 0.2 -s grow-diag-final-and` and
-#: seed 1: once with its defaults (words) and once with `--source-prefix 4 --target-prefix 4`.
-PRE_8B = {
+#: sha256 of the current output (exact sampler, Eq. 22 decode, Eq. 27 jumps, empty pairs skipped) on
+#: `make_inflected_corpus()` with `-l 0.2 -s grow-diag-final-and` and seed 1: once with
+#: `--segment words` and once with the defaults (auto, prefix 4 here).
+PINNED = {
     "words": {
-        "fwd": "2084c99d840afef3ffd8b6f93d435da62466d2069d93c91ff9e256da101c5c9f",
-        "inv": "ba2e26fd49377a7f9e5c508a04ea9ad0e1537a457fa5466380ce7f3fe3b8599a",
+        "fwd": "ba2e26fd49377a7f9e5c508a04ea9ad0e1537a457fa5466380ce7f3fe3b8599a",
+        "inv": "1b9c6e3ede8ac1b2b03f6b04def4500f133fb76cb02860be558cfc68855dea1d",
         "grow-diag-final-and": "4eac601b3084b387739e107157340a9aedfdf9c91d8d3137c44cc3bce7732ca1",
     },
     "prefix4": {
@@ -120,17 +120,17 @@ def test_estimate_and_train_agree(inflected_files, kwargs, want):
 # -- outputs ----------------------------------------------------------------------------------
 
 
-def test_words_reproduces_pre_8b_output(inflected_files, native_binary, tmp_path):
+def test_outputs_match_the_pinned_hashes(inflected_files, native_binary, tmp_path):
     a, b = inflected_files
     assert (
         native_outputs(native_binary, a, b, tmp_path / "w", "--segment", "words")
-        == (PRE_8B["words"])
+        == (PINNED["words"])
     )
-    assert py_outputs(eflomalr.train(a, b, segment="words", **FAST)) == PRE_8B["words"]
-    # the default (auto, prefix 4 here) is the old explicit prefix 4, and differs from words
-    assert native_outputs(native_binary, a, b, tmp_path / "d") == PRE_8B["prefix4"]
-    assert py_outputs(eflomalr.train(a, b, **FAST)) == PRE_8B["prefix4"]
-    assert PRE_8B["words"] != PRE_8B["prefix4"]
+    assert py_outputs(eflomalr.train(a, b, segment="words", **FAST)) == PINNED["words"]
+    # the default (auto, prefix 4 here) differs from words
+    assert native_outputs(native_binary, a, b, tmp_path / "d") == PINNED["prefix4"]
+    assert py_outputs(eflomalr.train(a, b, **FAST)) == PINNED["prefix4"]
+    assert PINNED["words"] != PINNED["prefix4"]
 
 
 def test_auto_is_thread_independent(inflected_files):

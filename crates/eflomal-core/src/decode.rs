@@ -575,8 +575,8 @@ mod tests {
     /// of a one-token pair is −ln of its chosen link's mean conditional.
     #[test]
     fn accumulated_score_is_the_negative_log_of_the_averaged_probability() {
-        let b = Bitext::from_pair_bytes(b"a b\na b\n", b"x y\nx y\n", &TextOptions::default())
-            .unwrap();
+        let b =
+            Bitext::from_pair_bytes(b"a b\na b\n", b"x y\nx y\n", &TextOptions::default()).unwrap();
         let v = b.view(Direction::Forward);
         let cfg = ChainConfig {
             seed: 5,

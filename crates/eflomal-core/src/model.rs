@@ -194,7 +194,10 @@ impl Params {
 /// eflomal's automatic base iteration count x = max(2, round_half_even(l · 5000 / √K))
 /// (measured).
 pub fn auto_iterations(k: usize, length: f64) -> usize {
-    debug_assert!((0.0..=MAX_LENGTH).contains(&length), "length {length} is not validated");
+    debug_assert!(
+        (0.0..=MAX_LENGTH).contains(&length),
+        "length {length} is not validated"
+    );
     let x = (length * 5000.0 / (k.max(1) as f64).sqrt()).round_ties_even();
     if x > 2.0 {
         x as usize

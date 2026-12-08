@@ -386,13 +386,19 @@ fn write_file(path: &Path, bytes: &[u8]) -> R<()> {
 /// The file a path names, for comparing paths: canonical if it exists, else its directory
 /// canonical and its name.
 fn identity(p: &Path) -> PathBuf {
-    let canon = p.canonicalize().or_else(|e| match (p.parent(), p.file_name()) {
-        (Some(d), Some(n)) => {
-            let d = if d.as_os_str().is_empty() { Path::new(".") } else { d };
-            d.canonicalize().map(|d| d.join(n))
-        }
-        _ => Err(e),
-    });
+    let canon = p
+        .canonicalize()
+        .or_else(|e| match (p.parent(), p.file_name()) {
+            (Some(d), Some(n)) => {
+                let d = if d.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    d
+                };
+                d.canonicalize().map(|d| d.join(n))
+            }
+            _ => Err(e),
+        });
     let c = canon.unwrap_or_else(|_| p.to_path_buf());
     if cfg!(windows) {
         PathBuf::from(c.to_string_lossy().to_lowercase())
@@ -411,7 +417,12 @@ fn refuse_overlap(inputs: &[&Path], outputs: &[(&str, PathBuf)]) -> R<()> {
     for (k, (what, p)) in outputs.iter().enumerate() {
         let id = identity(p);
         if let Some((i, _)) = ins.iter().find(|(_, x)| *x == id) {
-            return Err(format!("the {what} {} is also the input {}", p.display(), i.display()).into());
+            return Err(format!(
+                "the {what} {} is also the input {}",
+                p.display(),
+                i.display()
+            )
+            .into());
         }
         if let Some((other, q)) = outputs[..k].iter().find(|(_, q)| identity(q) == id) {
             return Err(format!(
@@ -649,7 +660,10 @@ fn cmd_train(a: TrainArgs) -> R<()> {
                 if let Some(sc) = out.scores(d) {
                     let mut text = Vec::new();
                     format_scores(sc, &mut text);
-                    write_file(&with_suffix(prefix, &format!(".{}.scores", d.name())), &text)?;
+                    write_file(
+                        &with_suffix(prefix, &format!(".{}.scores", d.name())),
+                        &text,
+                    )?;
                 }
             }
             if let (Some(f), Some(i)) = (&out.fwd, &out.inv) {

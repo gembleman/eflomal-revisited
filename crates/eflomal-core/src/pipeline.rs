@@ -295,9 +295,15 @@ pub fn train(
         accumulate,
     };
     let mut chains: Vec<Chain> = if cfg.exact {
+        let layout = Layout {
+            blocks: 1,
+            round: Layout::default().round,
+        };
         jobs.par_iter()
             .with_max_len(1)
-            .map(|&(n, d, s)| crate::oracle::run_chain(&bitext.view(d), &chain_cfg(n, s), progress))
+            .map(|&(n, d, s)| {
+                crate::sampler::run_chain(&bitext.view(d), &chain_cfg(n, s), layout, progress)
+            })
             .collect()
     } else {
         let runs = jobs
@@ -598,12 +604,8 @@ mod tests {
 
     #[test]
     fn symmetrize_two_texts() {
-        let out = symmetrize_pharaoh(
-            b"0-0 1-1\n0-0\n",
-            b"0-0\n0-0 0-1\n",
-            Method::Intersect,
-        )
-        .unwrap();
+        let out =
+            symmetrize_pharaoh(b"0-0 1-1\n0-0\n", b"0-0\n0-0 0-1\n", Method::Intersect).unwrap();
         assert_eq!(out, b"0-0\n0-0\n");
     }
 

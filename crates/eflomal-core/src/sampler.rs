@@ -299,7 +299,10 @@ impl Counts for Overlaid<'_> {
     }
     #[inline]
     fn jump_total(&self) -> u64 {
-        self.jump.total().wrapping_add_signed(i64::from(self.ov.jump_total)) - u64::from(self.n_jumps)
+        self.jump
+            .total()
+            .wrapping_add_signed(i64::from(self.ov.jump_total))
+            - u64::from(self.n_jumps)
     }
     #[inline(always)]
     fn jump_term(&self, m: i32, _alpha: f32) -> f32 {
@@ -1330,7 +1333,9 @@ mod tests {
     }
 
     fn noisy(n: u32) -> Bitext {
-        let word = |k: u32, i: u32, m: u32| ((k.wrapping_mul(2_654_435_761) ^ i.wrapping_mul(40_503)) >> 7 & 0xff) % m;
+        let word = |k: u32, i: u32, m: u32| {
+            ((k.wrapping_mul(2_654_435_761) ^ i.wrapping_mul(40_503)) >> 7 & 0xff) % m
+        };
         let mut src = Vec::new();
         let mut tgt = Vec::new();
         for k in 0..n {

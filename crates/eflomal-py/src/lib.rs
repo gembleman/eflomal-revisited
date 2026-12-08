@@ -529,7 +529,11 @@ impl Inner {
             (None, Some(d)) => {
                 let d = parse_direction(d)?;
                 if !self.has(d) {
-                    let have = if d == Direction::Forward { "inv" } else { "fwd" };
+                    let have = if d == Direction::Forward {
+                        "inv"
+                    } else {
+                        "fwd"
+                    };
                     return Err(PyValueError::new_err(format!(
                         "the model has no '{}' direction (only {have})",
                         d.name()
