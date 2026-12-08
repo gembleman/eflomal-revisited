@@ -12,90 +12,26 @@
 //! of a sentence with a non-empty source side; [`Stream::Fertility`] at `(chain, t, word type)`
 //! for the fertility table used in sweep t.
 
-use std::sync::Arc;
 use std::time::Instant;
 
 use crate::bitext::View;
 use crate::cancel;
-use crate::counts::{FertCounts, JumpCounts, LexCounts, FERT_CATS, F_MAX, NULL};
+use crate::chain::{acc_offsets, accumulate_into, null_fraction, Chain, ChainConfig};
+use crate::counts::{
+    fert_counts, jump_counts, lex_counts, sentence_fertility, sentence_jumps, FertCounts,
+    JumpCounts, FERT_CATS, F_MAX, NULL,
+};
 use crate::model::{
-    cumulate, fill_weights, rescue_weights, total_ok, Hyper, Params, Plain, Token, EPS,
+    cumulate, fill_weights, last_model, rescue_weights, total_ok, Hyper, Params, Plain, Token, EPS,
 };
 use crate::pipeline::Progress;
-use crate::priors::DirPriors;
-use crate::rng::{chain_id, draw_cumulative, Rng, Stream};
+use crate::rng::{chain_of, draw_cumulative, Rng, Stream};
 
 /// Fertility ratios are clamped to this range so that an extreme draw cannot overflow `f32`.
 const RATIO_MIN: f64 = 1e-30;
 const RATIO_MAX: f64 = 1e30;
 /// Gamma variates are floored here before they are divided.
 const GAMMA_MIN: f64 = 1e-300;
-
-/// What one chain needs besides the corpus view.
-#[derive(Clone, Debug)]
-pub struct ChainConfig {
-    pub seed: u64,
-    pub hyper: Hyper,
-    /// Iterations of Model 1, 2, 3.
-    pub iters: [usize; 3],
-    /// 0-based sampler index within the direction.
-    pub sampler: u32,
-    /// Prior counts of the chain's direction, in the view's ids.
-    pub priors: Option<Arc<DirPriors>>,
-    /// Add up the normalised conditionals of every sweep of the last model ([`Chain::acc`]).
-    pub accumulate: bool,
-}
-
-impl ChainConfig {
-    /// The weight constants of the chain's direction.
-    pub fn params(&self, view: &View<'_>) -> Params {
-        Params::with_priors(&self.hyper, view.tgt.n_types() - 1, self.priors.clone())
-            .for_corpus(view.tgt.n_tokens(), view.len())
-    }
-}
-
-/// The state of one chain.
-#[derive(Clone, Debug)]
-pub struct Chain {
-    /// a_j per target token of the view (same offsets as the view's target side); [`EPS`] =
-    /// NULL.
-    pub align: Vec<u16>,
-    pub lex: LexCounts,
-    /// Jump counts; consistent with `align` once a Model 2 or 3 sweep has run.
-    pub jump: JumpCounts,
-    /// R(e, n), `FERT_CATS` per source id; empty unless Model 3 is active.
-    pub ratio: Vec<f32>,
-    /// The last model that ran (1 if none did: the random start is scored with Model 1).
-    pub model: u8,
-    /// With [`ChainConfig::accumulate`]: per sampled target token the sum of its normalised
-    /// conditionals (I + 1 values, ε last) over the sweeps of the last model, at the offsets
-    /// of [`acc_offsets`]; otherwise empty.
-    pub acc: Vec<f32>,
-}
-
-/// Start of each sentence's accumulator block: J · (I + 1) values for a sentence with both
-/// sides non-empty, none otherwise (K + 1 offsets).
-pub fn acc_offsets(view: &View<'_>) -> Vec<usize> {
-    let mut off = Vec::with_capacity(view.len() + 1);
-    let mut at = 0usize;
-    off.push(0);
-    for k in 0..view.len() {
-        let (i, j) = (view.src.line_len(k), view.tgt.line_len(k));
-        if i > 0 && j > 0 {
-            at += j * (i + 1);
-        }
-        off.push(at);
-    }
-    off
-}
-
-/// The last model of a schedule with at least one sweep (0 if none).
-pub fn last_model(iters: &[usize; 3]) -> u8 {
-    (1..=3u8)
-        .rev()
-        .find(|&m| iters[usize::from(m) - 1] > 0)
-        .unwrap_or(0)
-}
 
 /// Turn the weights `w` of one token into cumulative sums for [`draw_cumulative`], first adding
 /// the normalised weights to `acc` if given. If the total is not usable ([`total_ok`]),
@@ -121,21 +57,6 @@ pub fn finish_weights(w: &mut [f32], acc: Option<&mut [f32]>, rescue: impl FnOnc
     }
 }
 
-/// Add w · (1 / Σw) to `acc` (Σw summed left to right, as the decode pass).
-#[inline]
-pub fn accumulate_into(acc: &mut [f32], w: &[f32]) {
-    let total: f32 = w.iter().sum();
-    let inv = 1.0 / total;
-    for (a, &x) in acc.iter_mut().zip(w) {
-        *a += x * inv;
-    }
-}
-
-/// Counter word of the RNG for a view's direction and a sampler.
-pub fn chain_of(view: &View<'_>, sampler: u32) -> u32 {
-    chain_id(u32::from(view.direction.reverse()), sampler)
-}
-
 /// Random initialisation: for each target token one `f32` u; ε if I = 0 or
 /// u < p_ε, else `below(I)`.
 pub fn init_alignment(view: &View<'_>, rng: &Rng, chain: u32, p_null: f32) -> Vec<u16> {
@@ -154,81 +75,6 @@ pub fn init_alignment(view: &View<'_>, rng: &Rng, chain: u32, p_null: f32) -> Ve
         }
     }
     a
-}
-
-/// Lexical counts of an alignment.
-pub fn lex_counts(view: &View<'_>, align: &[u16]) -> LexCounts {
-    let off = view.tgt.offsets();
-    let mut lex = LexCounts::new(view.src.n_types(), view.tgt.n_types());
-    for k in 0..view.len() {
-        let (src, tgt) = view.pair(k);
-        if src.is_empty() {
-            continue;
-        }
-        for (&f, &a) in tgt.iter().zip(&align[off[k]..off[k + 1]]) {
-            let e = if a == EPS { NULL } else { src[a as usize] };
-            lex.inc(e, f);
-        }
-    }
-    lex
-}
-
-/// The jumps of one sentence's alignment: from −1 through the non-NULL positions
-/// to I; nothing if J = 0 or I = 0.
-pub fn sentence_jumps(i_len: usize, a: &[u16], mut f: impl FnMut(i32)) {
-    if a.is_empty() || i_len == 0 {
-        return;
-    }
-    let mut prev = -1i32;
-    for &x in a {
-        if x != EPS {
-            f(i32::from(x) - prev);
-            prev = i32::from(x);
-        }
-    }
-    f(i_len as i32 - prev);
-}
-
-/// Jump counts of an alignment.
-pub fn jump_counts(view: &View<'_>, align: &[u16]) -> JumpCounts {
-    let off = view.tgt.offsets();
-    let mut jump = JumpCounts::default();
-    for k in 0..view.len() {
-        sentence_jumps(view.src.line_len(k), &align[off[k]..off[k + 1]], |m| {
-            jump.inc(m)
-        });
-    }
-    jump
-}
-
-/// Fertility counts c″(e, n) of an alignment (every source token of a pair with both sides
-/// non-empty, fertility 0 included).
-pub fn fert_counts(view: &View<'_>, align: &[u16]) -> FertCounts {
-    let off = view.tgt.offsets();
-    let mut fc = FertCounts::new(view.src.n_types());
-    let mut phi = Vec::new();
-    for k in 0..view.len() {
-        let src = view.src.line(k);
-        if off[k] == off[k + 1] {
-            continue;
-        }
-        sentence_fertility(src.len(), &align[off[k]..off[k + 1]], &mut phi);
-        for (&e, &n) in src.iter().zip(&phi) {
-            fc.inc(e, usize::from(n));
-        }
-    }
-    fc
-}
-
-/// φ_i of every source position of one sentence into `phi` (resized to I).
-pub fn sentence_fertility(i_len: usize, a: &[u16], phi: &mut Vec<u16>) {
-    phi.clear();
-    phi.resize(i_len, 0);
-    for &x in a {
-        if x != EPS {
-            phi[x as usize] += 1;
-        }
-    }
 }
 
 /// Draw π_e ~ Dir(γ + c″(e, ·)) for every source word type and return the ratio table
@@ -372,16 +218,6 @@ fn sweep(
                 prev = n;
             }
         }
-    }
-}
-
-/// Fraction of target tokens currently aligned to NULL.
-pub fn null_fraction(view: &View<'_>, ch: &Chain) -> f64 {
-    let n = view.tgt.n_tokens();
-    if n == 0 {
-        0.0
-    } else {
-        f64::from(ch.lex.total(NULL)) / n as f64
     }
 }
 

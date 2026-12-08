@@ -14,6 +14,9 @@
   / `score_model` are removed.
 - `align --fast`: ties give the lowest position as in the plain recursion; one J x (I+1) matrix per
   pair instead of four, and a pair needing more than 256 MB is an error naming its line.
+- `eflomal_core::oracle` is now test-only (the plain reference sampler); its production items moved:
+  `ChainConfig`, `Chain`, `acc_offsets`, `accumulate_into`, `null_fraction` to `chain`; the count
+  builders to `counts`; `last_model` to `model`; `chain_of` to `rng`.
 
 ## 0.1.0 (2026-11-21)
 

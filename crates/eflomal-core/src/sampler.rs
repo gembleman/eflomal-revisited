@@ -8,11 +8,11 @@
 //! ([`Overlay`]). After the round the overlays are added to the shared counts in block order
 //! (integer additions, so the counts after a round do not depend on the order either) and
 //! cleared. With one block every sentence sees the exact counts, so the chain equals the
-//! sequential oracle ([`crate::oracle::run_chain`]) bit for bit; the tests check it.
+//! sequential reference (`oracle::run_chain`, test-only) bit for bit; the tests check it.
 //!
-//! Random numbers are those of the oracle: [`Stream::Align`] at `(chain, t, sentence)`, so a
+//! Random numbers are those of the reference sampler: [`Stream::Align`] at `(chain, t, sentence)`, so a
 //! sentence draws the same numbers whichever thread samples it. Fertility tables are drawn per
-//! word type from [`Stream::Fertility`] in parallel chunks, with the same numbers as the oracle.
+//! word type from [`Stream::Fertility`] in parallel chunks, with the same numbers as the reference sampler.
 //!
 //! Work items: the chains of a run share one rayon pool (one task per chain); within a chain
 //! each round is one task per block. Each block owns its scratch buffers, which are reused
@@ -27,19 +27,17 @@ use rayon::prelude::*;
 
 use crate::bitext::View;
 use crate::cancel;
+use crate::chain::{acc_offsets, accumulate_into, null_fraction, Chain, ChainConfig};
 use crate::counts::{
-    JumpCounts, LexCounts, SentenceGather, FERT_CATS, F_MAX, JUMP_BUCKETS, MAX_JUMP, NULL,
+    fert_counts, jump_counts, lex_counts, sentence_fertility, JumpCounts, LexCounts,
+    SentenceGather, FERT_CATS, F_MAX, JUMP_BUCKETS, MAX_JUMP, NULL,
 };
 use crate::model::{
-    cumulate, fill_weights, ratio_of, rescue_weights, total_ok, Counts, Gathered, JumpTable,
-    Params, Token, EPS,
-};
-use crate::oracle::{
-    acc_offsets, accumulate_into, chain_of, fert_counts, jump_counts, last_model, lex_counts,
-    null_fraction, sentence_fertility, Chain, ChainConfig,
+    cumulate, fill_weights, last_model, ratio_of, rescue_weights, total_ok, Counts, Gathered,
+    JumpTable, Params, Token, EPS,
 };
 use crate::pipeline::Progress;
-use crate::rng::{draw_cumulative, Rng, Stream};
+use crate::rng::{chain_of, draw_cumulative, Rng, Stream};
 use crate::timing::{self, Counter, Phase};
 
 /// Blocks per chain (B).
@@ -251,7 +249,7 @@ impl Overlay {
 /// overlay, minus the token's own contribution, which is subtracted on the fly as in
 /// [`crate::decode`] (the lexical count of (e_old, f) and n(e_old) less one, the one or two
 /// jumps through the token less one each). These are exactly the counts after a real removal,
-/// so the weights have the oracle's bits, but a token whose alignment does not change never
+/// so the weights have the sequential sampler's bits, but a token whose alignment does not change never
 /// touches the overlay. `rinv` caches 1 / (A + n(e)) of the sentence's positions (index I =
 /// NULL) with the token included; `r_old` is the value of e_old with the token removed.
 #[derive(Clone, Copy)]
@@ -391,7 +389,7 @@ fn refresh(sh: &Shared<'_>, ov: &Overlay, src: &[u32], rinv: &mut [f32], e: u32)
 }
 
 /// Sample the alignment `a` of sentence k against the shared counts plus the block's overlay
-/// (the same steps and numbers as the oracle's sweep; the token's removal is
+/// (the same steps and numbers as the sequential sweep; the token's removal is
 /// virtual, see [`Overlaid`]). A non-empty `acc` (the sentence's J · (I + 1) accumulator
 /// values) gets every token's normalised conditional added.
 fn sample_sentence(sh: &Shared<'_>, k: usize, a: &mut [u16], blk: &mut Block, acc: &mut [f32]) {
@@ -773,7 +771,7 @@ fn sweep(
 // ------------------------------------------------------------------------------------------
 // Chain
 
-/// [`crate::oracle::init_alignment`], computed in parallel chunks of sentences (same result).
+/// The reference `oracle::init_alignment` (test-only), computed in parallel chunks of sentences (same result).
 pub fn init_alignment(view: &View<'_>, rng: &Rng, chain: u32, p_null: f32) -> Vec<u16> {
     let off = view.tgt.offsets();
     let k_n = view.len();
@@ -805,7 +803,7 @@ pub fn init_alignment(view: &View<'_>, rng: &Rng, chain: u32, p_null: f32) -> Ve
     a
 }
 
-/// [`crate::oracle::fertility_ratios`] computed in parallel chunks of word types (same result:
+/// The reference `oracle::fertility_ratios` (test-only) computed in parallel chunks of word types (same result:
 /// every type has its own random stream).
 pub fn fertility_ratios(
     fc: &crate::counts::FertCounts,
@@ -871,7 +869,7 @@ fn new_blocks(k_n: usize, layout: Layout) -> Vec<Block> {
 }
 
 /// Run one chain through the whole schedule with the block-parallel sweep and prepare it for
-/// the decode pass, as [`crate::oracle::run_chain`].
+/// the decode pass, as the reference `oracle::run_chain` (test-only).
 pub fn run_chain(
     view: &View<'_>,
     cfg: &ChainConfig,
@@ -1397,7 +1395,7 @@ mod tests {
                 let four = with_threads(4, || run_chain(&v, &c, l, &|_| {}));
                 assert!(same_chain(&one, &four), "{dir:?} {iters:?}");
                 // every token's sums add up to the number of sweeps of the last model
-                let sweeps = iters[usize::from(oracle::last_model(&iters)) - 1] as f32;
+                let sweeps = iters[usize::from(last_model(&iters)) - 1] as f32;
                 let ao = acc_offsets(&v);
                 assert_eq!(one.acc.len(), ao[v.len()]);
                 for k in 0..v.len() {

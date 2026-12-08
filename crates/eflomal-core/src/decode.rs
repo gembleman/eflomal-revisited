@@ -14,13 +14,15 @@
 use rayon::prelude::*;
 
 use crate::bitext::View;
-use crate::counts::{JumpCounts, LexCounts, SentenceGather, JUMP_BUCKETS, NULL};
+use crate::chain::{acc_offsets, Chain};
+use crate::counts::{
+    sentence_fertility, JumpCounts, LexCounts, SentenceGather, JUMP_BUCKETS, NULL,
+};
 use crate::io::Direction;
 use crate::model::{
     fill_weights, ratio_of, rescue_weights, total_ok, Counts, Gathered, JumpTable, Params, Token,
     EPS,
 };
-use crate::oracle::{acc_offsets, sentence_fertility, Chain};
 
 /// The counts of a chain with one target token's contribution removed on the fly: the
 /// lexical count of (e_old, f) and n(e_old) less one, and the one or two jumps through the
@@ -401,8 +403,10 @@ fn decode_sentence(
 mod tests {
     use super::*;
     use crate::bitext::{Bitext, TextOptions};
+    use crate::chain::ChainConfig;
     use crate::model::{Hyper, Plain};
-    use crate::oracle::{chain_of, run_chain, ChainConfig};
+    use crate::oracle::run_chain;
+    use crate::rng::chain_of;
     use crate::rng::{Rng, Stream};
 
     /// The on-the-fly removal gives exactly the weights of a real removal.

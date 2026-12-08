@@ -15,6 +15,8 @@
 //! [`Draws`] turns one `(chain, iteration, item)` address into a sequential stream of `u32`,
 //! four per Philox call.
 
+use crate::bitext::View;
+
 /// Philox4x32 multipliers and Weyl key increments (Salmon et al. 2011, Random123).
 const M0: u32 = 0xD251_1F53;
 const M1: u32 = 0xCD9E_8D57;
@@ -228,6 +230,11 @@ fn last_nonzero(cum: &[f32]) -> usize {
         }
     }
     cum.len() - 1
+}
+
+/// Counter word of the RNG for a view's direction and a sampler.
+pub fn chain_of(view: &View<'_>, sampler: u32) -> u32 {
+    chain_id(u32::from(view.direction.reverse()), sampler)
 }
 
 #[cfg(test)]

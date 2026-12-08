@@ -2,8 +2,8 @@
 //! of one alignment variable.
 //!
 //! The weights are computed in `f32` in a fixed order of operations, written out in
-//! [`fill_weights`], so that every sampler that calls it (the sequential oracle, the
-//! parallel sampler, the decode pass) gets the same bits from the same counts.
+//! [`fill_weights`], so that every sampler that calls it (the sampler, the
+//! decode pass) gets the same bits from the same counts.
 
 use std::sync::Arc;
 
@@ -688,6 +688,14 @@ pub fn cumulate(w: &mut [f32]) -> f32 {
         *x = s;
     }
     s
+}
+
+/// The last model of a schedule with at least one sweep (0 if none).
+pub fn last_model(iters: &[usize; 3]) -> u8 {
+    (1..=3u8)
+        .rev()
+        .find(|&m| iters[usize::from(m) - 1] > 0)
+        .unwrap_or(0)
 }
 
 #[cfg(test)]

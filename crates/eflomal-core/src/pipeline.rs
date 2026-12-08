@@ -3,8 +3,8 @@
 //! a model plus Pharaoh alignments.
 //!
 //! [`train`] runs every chain (direction × sampler) as one task of the current rayon pool, with
-//! the exact sequential sampler ([`crate::oracle`]) or, without `exact`, the block-parallel
-//! one ([`crate::sampler`], an approximation); then the decode pass of each direction. With priors (a
+//! the block-parallel sampler ([`crate::sampler`]) with one block (`exact`) or, without `exact`,
+//! with several (an approximation); then the decode pass of each direction. With priors (a
 //! priors file or a saved model) their counts are added to the hyperparameters;
 //! [`align`] is training on new text with a saved model as priors, [`align_fast`] the
 //! deterministic decode of a saved model's HMM.
@@ -17,10 +17,11 @@ use std::time::Duration;
 use rayon::prelude::*;
 
 use crate::bitext::{Bitext, TextOptions};
+use crate::chain::{Chain, ChainConfig};
 use crate::decode::{decode_parts, join_parts, Decoded};
 use crate::io::{Direction, Model, ModelOptions};
+use crate::model::last_model;
 use crate::model::{schedule, Hyper, Params, MAX_LENGTH};
-use crate::oracle::{last_model, Chain, ChainConfig};
 use crate::priors::{training_link_counts, DirPriors, DirTable, PriorSet};
 use crate::sampler::Layout;
 use crate::symmetrize::{symmetrize_text, Method};

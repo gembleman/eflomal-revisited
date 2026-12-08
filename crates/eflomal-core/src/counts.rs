@@ -14,6 +14,9 @@
 //! counts: two tables with the same contents compare equal ([`LexCounts::same_counts`]) even if
 //! their internal layouts differ.
 
+use crate::bitext::View;
+use crate::model::EPS;
+
 /// Source id of the NULL word ε in every direction's source vocabulary.
 pub const NULL: u32 = 0;
 /// Largest absolute jump with its own bucket; longer jumps are clamped (M_J).
@@ -669,6 +672,81 @@ impl FertCounts {
 
     pub fn memory_bytes(&self) -> usize {
         self.c.capacity() * 4
+    }
+}
+
+/// Lexical counts of an alignment.
+pub fn lex_counts(view: &View<'_>, align: &[u16]) -> LexCounts {
+    let off = view.tgt.offsets();
+    let mut lex = LexCounts::new(view.src.n_types(), view.tgt.n_types());
+    for k in 0..view.len() {
+        let (src, tgt) = view.pair(k);
+        if src.is_empty() {
+            continue;
+        }
+        for (&f, &a) in tgt.iter().zip(&align[off[k]..off[k + 1]]) {
+            let e = if a == EPS { NULL } else { src[a as usize] };
+            lex.inc(e, f);
+        }
+    }
+    lex
+}
+
+/// The jumps of one sentence's alignment: from −1 through the non-NULL positions
+/// to I; nothing if J = 0 or I = 0.
+pub fn sentence_jumps(i_len: usize, a: &[u16], mut f: impl FnMut(i32)) {
+    if a.is_empty() || i_len == 0 {
+        return;
+    }
+    let mut prev = -1i32;
+    for &x in a {
+        if x != EPS {
+            f(i32::from(x) - prev);
+            prev = i32::from(x);
+        }
+    }
+    f(i_len as i32 - prev);
+}
+
+/// Jump counts of an alignment.
+pub fn jump_counts(view: &View<'_>, align: &[u16]) -> JumpCounts {
+    let off = view.tgt.offsets();
+    let mut jump = JumpCounts::default();
+    for k in 0..view.len() {
+        sentence_jumps(view.src.line_len(k), &align[off[k]..off[k + 1]], |m| {
+            jump.inc(m)
+        });
+    }
+    jump
+}
+
+/// Fertility counts c″(e, n) of an alignment (every source token of a pair with both sides
+/// non-empty, fertility 0 included).
+pub fn fert_counts(view: &View<'_>, align: &[u16]) -> FertCounts {
+    let off = view.tgt.offsets();
+    let mut fc = FertCounts::new(view.src.n_types());
+    let mut phi = Vec::new();
+    for k in 0..view.len() {
+        let src = view.src.line(k);
+        if off[k] == off[k + 1] {
+            continue;
+        }
+        sentence_fertility(src.len(), &align[off[k]..off[k + 1]], &mut phi);
+        for (&e, &n) in src.iter().zip(&phi) {
+            fc.inc(e, usize::from(n));
+        }
+    }
+    fc
+}
+
+/// φ_i of every source position of one sentence into `phi` (resized to I).
+pub fn sentence_fertility(i_len: usize, a: &[u16], phi: &mut Vec<u16>) {
+    phi.clear();
+    phi.resize(i_len, 0);
+    for &x in a {
+        if x != EPS {
+            phi[x as usize] += 1;
+        }
     }
 }
 

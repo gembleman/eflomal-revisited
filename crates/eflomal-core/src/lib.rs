@@ -3,13 +3,15 @@
 
 pub mod bitext;
 pub mod cancel;
+pub mod chain;
 pub mod corpus;
 pub mod counts;
 pub mod decode;
 pub mod hmm;
 pub mod io;
 pub mod model;
-pub mod oracle;
+#[cfg(test)]
+mod oracle;
 pub mod pipeline;
 pub mod priors;
 pub mod rng;
