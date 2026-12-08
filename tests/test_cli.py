@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 
@@ -395,3 +396,18 @@ def test_closed_stdout_is_a_broken_pipe(monkeypatch):
     monkeypatch.setattr(sys, "stdout", Closed)
     with pytest.raises(BrokenPipeError):
         cli._write_bytes(None, b"x\n")
+
+
+def test_outputs_are_compared_by_file_identity_and_scores_sidecars(tmp_path, joined_file, cli_cmd):
+    link = tmp_path / "hard.txt"
+    os.link(joined_file, link)
+    before = link.read_bytes()
+    r = _run(cli_cmd, "train", str(joined_file), "-o", str(tmp_path / "o"), "-q", *FAST,
+             "--save", str(link))
+    assert r.returncode == 1 and b"also the input" in r.stderr, r.stderr
+    assert link.read_bytes() == before
+    prefix = tmp_path / "s"
+    r = _run(cli_cmd, "train", str(joined_file), "-o", str(prefix), "-q", *FAST, "--scores",
+             "--directions", "fwd", "--save", f"{prefix}.fwd.scores")
+    assert r.returncode == 1 and b"also the scores output" in r.stderr, r.stderr
+    assert not list(tmp_path.glob("s.*"))

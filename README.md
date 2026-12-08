@@ -70,8 +70,9 @@ Japanese, `--segment words` can be slightly better (see the results).
 **Decoding (paper Eq. 22).** Each link is the argmax of the normalised conditional P(a_j = i | a_-j)
 averaged over the samplers and over every sweep of the last model. The conditionals of all sweeps need
 4 · Σ J·(I+1) bytes per sampler and direction; above `--accumulate-limit` (default 4096 MB) a default
-run warns and averages only each sampler's last sweep, `--accumulate` refuses instead and
-`--no-accumulate` always uses the last sweep.
+run warns and averages only each sampler's final-state conditional (the chain's end state scored with the
+fertility table of its last sweep; not Eq. 22), `--accumulate` refuses instead and `--no-accumulate`
+always does so.
 
 **New text.** `align` samples new sentences with a saved model's counts as priors (eflomal's method
 for priors files, packaged); `align --fast` decodes each sentence exactly with the model's HMM, gives

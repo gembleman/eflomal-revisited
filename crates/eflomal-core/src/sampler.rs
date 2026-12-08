@@ -450,6 +450,9 @@ fn sample_sentence(sh: &Shared<'_>, k: usize, a: &mut [u16], blk: &mut Block, ac
     }
     let mut prev = -1i32;
     for j in 0..a.len() {
+        if j % cancel::TOKENS_PER_CHECK == cancel::TOKENS_PER_CHECK - 1 {
+            cancel::check();
+        }
         let f = tgt[j];
         let old = a[j];
         let next = if model >= 2 {
@@ -962,12 +965,6 @@ fn run_chain_with(
             });
         }
     }
-    if ch.model >= 3 {
-        ch.ratio = timing::time(Phase::Fertility, || {
-            let fc = fert_counts(view, &ch.align);
-            fertility_ratios(&fc, view.src.n_types(), &p, &fert_rng, chain, t + 1)
-        });
-    }
     if timing::enabled() {
         timing::count(Counter::LexBytesFinal, ch.lex.memory_bytes() as u64);
         timing::count(Counter::AlignBytes, (ch.align.capacity() * 2) as u64);
@@ -1268,16 +1265,8 @@ fn end_sweep(run: &Run<'_>, st: &mut RunState) {
     });
 }
 
-/// The end of the schedule: the final fertility tables and the measurement counters.
+/// The end of the schedule: the measurement counters.
 fn finish_chain(run: &Run<'_>, st: &mut RunState) {
-    let v = &run.view;
-    if st.ch.model >= 3 {
-        let t = st.t + 1;
-        st.ch.ratio = timing::time(Phase::Fertility, || {
-            let fc = fert_counts(v, &st.ch.align);
-            fertility_ratios(&fc, v.src.n_types(), &run.p, &run.fert_rng, run.chain, t)
-        });
-    }
     if timing::enabled() {
         timing::count(Counter::LexBytesFinal, st.ch.lex.memory_bytes() as u64);
         timing::count(Counter::AlignBytes, (st.ch.align.capacity() * 2) as u64);

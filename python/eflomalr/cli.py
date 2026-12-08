@@ -147,12 +147,13 @@ def _add_sampling_args(p: argparse.ArgumentParser) -> None:
         action="store_true",
         help="require decoding from the average of the conditionals of every sweep of the last "
         "model (paper Eq. 22, the default while it fits --accumulate-limit); fail instead of "
-        "falling back to each sampler's last sweep",
+        "falling back to each sampler's final-state conditional",
     )
     g.add_argument(
         "--no-accumulate",
         action="store_true",
-        help="decode from each sampler's last sweep alone (no extra memory)",
+        help="decode from each sampler's final-state conditional alone (the chain's end "
+        "state, not Eq. 22; no extra memory)",
     )
     g.add_argument(
         "--accumulate-limit",
@@ -389,17 +390,26 @@ def _identity(path: str) -> str:
     return os.path.normcase(os.path.realpath(path))
 
 
+def _same_path(a: str, b: str) -> bool:
+    try:
+        if os.path.samefile(a, b):
+            return True
+    except OSError:
+        pass
+    return _identity(a) == _identity(b)
+
+
 def _refuse_overlap(inputs: list[str], outputs: list[tuple[str, str]]) -> None:
-    """An output path must be neither an input (``-`` is standard input) nor another output."""
-    ins = {_identity(p): p for p in inputs if p != "-"}
-    seen: dict[str, tuple[str, str]] = {}
-    for what, path in outputs:
-        key = _identity(path)
-        if key in ins:
-            raise ValueError(f"the {what} {path} is also the input {ins[key]}")
-        if key in seen and seen[key] != (what, path):
-            raise ValueError(f"the {what} {path} is also the {seen[key][0]} {seen[key][1]}")
-        seen[key] = (what, path)
+    """An output path must be neither an input (``-`` is standard input) nor another output;
+    paths that exist are compared by file identity, others by resolved name."""
+    ins = [p for p in inputs if p != "-"]
+    for k, (what, path) in enumerate(outputs):
+        for i in ins:
+            if _same_path(i, path):
+                raise ValueError(f"the {what} {path} is also the input {i}")
+        for other, q in outputs[:k]:
+            if _same_path(q, path):
+                raise ValueError(f"the {what} {path} is also the {other} {q}")
 
 
 def _read_bytes(path: str) -> bytes:

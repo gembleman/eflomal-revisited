@@ -495,10 +495,21 @@ struct TrainData {
 }
 
 struct Inner {
-    model: Model,
+    model: Arc<Model>,
     train: Option<TrainData>,
     /// The model indexed for fast decoding, built on first use and reused by every call.
-    fast: FastModel,
+    fast: FastModel<Arc<Model>>,
+}
+
+impl Inner {
+    fn new(model: Model, train: Option<TrainData>) -> Self {
+        let model = Arc::new(model);
+        Inner {
+            fast: FastModel::new(Arc::clone(&model)),
+            model,
+            train,
+        }
+    }
 }
 
 enum Sel {
@@ -758,11 +769,7 @@ impl PyModel {
             )));
         }
         Ok(PyModel {
-            inner: Arc::new(Inner {
-                model,
-                train: None,
-                fast: FastModel::default(),
-            }),
+            inner: Arc::new(Inner::new(model, None)),
         })
     }
 
@@ -859,7 +866,7 @@ impl PyModel {
                     let bitext = load_bitext(src, tgt, &inner.model.options.text)?;
                     let mut warnings = corpus_warnings(&bitext);
                     let out = if fast {
-                        align_fast_with(&inner.fast, &inner.model, &bitext, Some(directions))
+                        align_fast_with(&inner.fast, &bitext, Some(directions))
                     } else {
                         core_align(&inner.model, &bitext, &cfg, &|p| reporter.report(p))
                     }
@@ -998,11 +1005,7 @@ fn train(
         warnings,
     };
     Ok(PyModel {
-        inner: Arc::new(Inner {
-            model: model.expect("keep_model"),
-            train: Some(data),
-            fast: FastModel::default(),
-        }),
+        inner: Arc::new(Inner::new(model.expect("keep_model"), Some(data))),
     })
 }
 

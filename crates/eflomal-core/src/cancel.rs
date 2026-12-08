@@ -1,8 +1,8 @@
 //! Cooperative cancellation of long computations.
 //!
 //! Every computation checks for cancellation at bounded work intervals (each training iteration
-//! and sampler block, each decoded sentence, each target position of the fast HMM, and every
-//! progress event). When cancellation was requested, [`check`] unwinds with a [`Cancelled`]
+//! and sampler block, each decoded sentence, every [`TOKENS_PER_CHECK`] target tokens inside
+//! one sampled sentence, each target position of the fast HMM, and every progress event). When cancellation was requested, [`check`] unwinds with a [`Cancelled`]
 //! payload (via `resume_unwind`, so no panic message is printed); callers that started the work
 //! catch it with `std::panic::catch_unwind` and look for the payload with [`is_cancelled`].
 //! Rayon carries the payload from worker threads to the thread that started the parallel
@@ -141,6 +141,10 @@ pub fn is_requested() -> bool {
         None => FLAG.load(Ordering::Relaxed),
     })
 }
+
+/// Target tokens of one sampled sentence between two checks (a pair of tens of thousands of
+/// words must not delay a stop by a whole sweep).
+pub const TOKENS_PER_CHECK: usize = 4096;
 
 /// Unwind with [`Cancelled`] if cancellation was requested.
 #[inline]

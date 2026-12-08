@@ -183,10 +183,10 @@ def test_scores(corpus, tmp_path):
 def test_accumulate_above_the_limit_warns_or_refuses(corpus):
     src, tgt, _ = corpus
     last = eflomalr.train(src, tgt, accumulate=False, scores=True, **FAST)
-    with pytest.warns(RuntimeWarning, match="last sweep"):
+    with pytest.warns(RuntimeWarning, match="final-state"):
         over = eflomalr.train(src, tgt, accumulate_limit=0, scores=True, **FAST)
     assert over.alignments(direction="fwd").to_bytes() == last.alignments(direction="fwd").to_bytes()
-    assert over.training_warnings and "Eq. 22" in over.training_warnings[0]
+    assert over.training_warnings and "final-state" in over.training_warnings[0]
     with pytest.raises(ValueError, match="accumulate"):
         eflomalr.train(src, tgt, accumulate=True, accumulate_limit=0, **FAST)
 

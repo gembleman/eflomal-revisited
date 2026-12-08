@@ -27,7 +27,8 @@
 //! [`TIE_TOLERANCE`], relative) to the lowest position, ε counting as position I (as the
 //! sampler's decode).
 
-use std::sync::OnceLock;
+use std::borrow::Borrow;
+use std::sync::{Condvar, Mutex, OnceLock};
 
 use rustc_hash::FxHashMap;
 
@@ -67,10 +68,11 @@ impl Emission for Params {
 
 /// A saved model indexed once for fast decoding: the word → id maps of its vocabularies and,
 /// per direction (built on first use), [`Params`] over the model's own ids with one extra
-/// source id for unknown words. Immutable after construction, so one instance serves
-/// concurrent calls.
-#[derive(Default)]
-pub struct FastModel {
+/// source id for unknown words. It holds its model (`&Model`, `Arc<Model>`, ...), so its
+/// indexes always belong to the model it decodes with. Immutable after construction, so one
+/// instance serves concurrent calls.
+pub struct FastModel<M: Borrow<Model>> {
+    model: M,
     index: OnceLock<[FxHashMap<Box<[u8]>, u32>; 2]>,
     dirs: [OnceLock<Option<Params>>; 2],
 }
@@ -108,14 +110,28 @@ fn word_index(v: &Vocab) -> FxHashMap<Box<[u8]>, u32> {
         .collect()
 }
 
-impl FastModel {
-    fn index(&self, model: &Model) -> &[FxHashMap<Box<[u8]>, u32>; 2] {
+impl<M: Borrow<Model>> FastModel<M> {
+    pub fn new(model: M) -> Self {
+        FastModel {
+            model,
+            index: OnceLock::new(),
+            dirs: [OnceLock::new(), OnceLock::new()],
+        }
+    }
+
+    pub fn model(&self) -> &Model {
+        self.model.borrow()
+    }
+
+    fn index(&self) -> &[FxHashMap<Box<[u8]>, u32>; 2] {
+        let model = self.model();
         self.index
             .get_or_init(|| [word_index(&model.source), word_index(&model.target)])
     }
 
     /// The parameters of direction `d` (`None` if the model does not have it).
-    fn params(&self, model: &Model, d: Direction) -> Option<&Params> {
+    fn params(&self, d: Direction) -> Option<&Params> {
+        let model = self.model();
         let k = usize::from(d == Direction::Inverse);
         self.dirs[k]
             .get_or_init(|| {
@@ -141,11 +157,12 @@ impl FastModel {
     /// Decode direction `d` of `bitext` (read with the model's text options): Pharaoh text in
     /// the corpus's source-target order, one line per pair. An error if the model lacks `d` or a
     /// pair needs more than [`MAX_MATRIX_BYTES`] ([`decode`]).
-    pub fn decode(&self, model: &Model, bitext: &Bitext, d: Direction) -> Result<Vec<u8>, String> {
+    pub fn decode(&self, bitext: &Bitext, d: Direction) -> Result<Vec<u8>, String> {
+        let model = self.model();
         let p = self
-            .params(model, d)
+            .params(d)
             .ok_or_else(|| format!("the model has no {} direction", d.name()))?;
-        let [si, ti] = self.index(model);
+        let [si, ti] = self.index();
         let view = bitext.view(d);
         let (ei, fi, n_e) = match d {
             Direction::Forward => (si, ti, model.source.len()),
@@ -210,9 +227,58 @@ const CHUNK: usize = 32;
 const TIE_TOLERANCE: f64 = 1e-10;
 
 /// Most bytes of the forward matrix ([`matrix_bytes`]) one pair may need: 256 MiB, about
-/// 5,700 × 5,700 words. Each worker thread holds one pair's matrix at a time, so a run needs
-/// at most threads × this plus O(I + J) vectors.
+/// 5,700 × 5,700 words.
 pub const MAX_MATRIX_BYTES: u64 = 256 << 20;
+
+/// Most bytes of forward matrices all workers of the process hold at once: 2 GiB, eight pairs
+/// of the largest size. A worker reserves the matrix bytes of its chunk of sentences
+/// ([`CHUNK`], the largest pair's [`matrix_bytes`]) before decoding it and waits while other
+/// workers hold the budget, so the matrices need at most this plus O(I + J) vectors per
+/// worker, whatever the thread count; a run of small pairs is never delayed.
+pub const MATRIX_BUDGET_BYTES: u64 = 8 * MAX_MATRIX_BYTES;
+
+static MATRIX_BUDGET: ByteBudget = ByteBudget::new(MATRIX_BUDGET_BYTES);
+
+/// A pool of bytes that workers reserve and give back. A worker holds at most one reservation
+/// and waits for no other lock while holding it, and no reservation exceeds the pool, so the
+/// waits end.
+struct ByteBudget {
+    free: Mutex<u64>,
+    freed: Condvar,
+}
+
+struct Reserved<'a> {
+    budget: &'a ByteBudget,
+    bytes: u64,
+}
+
+impl ByteBudget {
+    const fn new(bytes: u64) -> Self {
+        ByteBudget {
+            free: Mutex::new(bytes),
+            freed: Condvar::new(),
+        }
+    }
+
+    fn reserve(&self, bytes: u64) -> Reserved<'_> {
+        let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
+        while *free < bytes {
+            free = self.freed.wait(free).unwrap_or_else(|e| e.into_inner());
+        }
+        *free -= bytes;
+        Reserved {
+            budget: self,
+            bytes,
+        }
+    }
+}
+
+impl Drop for Reserved<'_> {
+    fn drop(&mut self) {
+        *self.budget.free.lock().unwrap_or_else(|e| e.into_inner()) += self.bytes;
+        self.budget.freed.notify_all();
+    }
+}
 
 /// Bytes of the one I × J matrix of the decode of a pair: the forward state sums G_j(p) of
 /// every token, J · (I + 1) `f64`. Everything else (θ of a token, the jump table, the rolling
@@ -245,7 +311,17 @@ pub fn decode<E: Emission>(view: &View<'_>, p: &E) -> Result<Vec<u8>, String> {
         .map(|c| {
             let mut out = Vec::new();
             let mut s = Scratch::default();
-            for k in c * CHUNK..((c + 1) * CHUNK).min(k_n) {
+            let ks = c * CHUNK..((c + 1) * CHUNK).min(k_n);
+            let need = ks
+                .clone()
+                .map(|k| {
+                    let (src, tgt) = view.pair(k);
+                    matrix_bytes(src.len(), tgt.len())
+                })
+                .max()
+                .unwrap_or(0);
+            let _held = MATRIX_BUDGET.reserve(need);
+            for k in ks {
                 crate::cancel::check();
                 let (src, tgt) = view.pair(k);
                 let links = sentence(src, tgt, p, &mut s);
@@ -512,6 +588,31 @@ fn sentence_with<E: Emission>(
 mod tests {
     use super::*;
     use crate::model::Hyper;
+
+    #[test]
+    fn byte_budget_makes_workers_wait_for_each_other() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let budget = ByteBudget::new(10);
+        let held = AtomicU64::new(0);
+        let peak = AtomicU64::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    for _ in 0..50 {
+                        let r = budget.reserve(6);
+                        let now = held.fetch_add(6, Ordering::SeqCst) + 6;
+                        peak.fetch_max(now, Ordering::SeqCst);
+                        std::thread::yield_now();
+                        held.fetch_sub(6, Ordering::SeqCst);
+                        drop(r);
+                    }
+                });
+            }
+        });
+        assert_eq!(peak.load(Ordering::SeqCst), 6);
+        assert_eq!(*budget.free.lock().unwrap(), 10);
+        drop(budget.reserve(0));
+    }
 
     /// Brute force: enumerate every alignment of a tiny sentence and sum the joint; the
     /// normalised posterior per (j, i), i = I for NULL.

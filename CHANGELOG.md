@@ -6,8 +6,8 @@
   sampler is an opt-in approximation (`--block-sampler`, Python `exact=False`; `--exact` is gone).
 - Links are decoded as in Eq. 22: the argmax of the normalised conditional averaged over all samplers
   and all sweeps of the last model; the extra final pass is gone. Above `--accumulate-limit` a default
-  run warns and averages each sampler's last sweep only (`--accumulate` refuses, `--no-accumulate`
-  always does so).
+  run warns and averages each sampler's final-state conditional only (the chain's end state, not Eq. 22;
+  `--accumulate` refuses, `--no-accumulate` always does so).
 - Scores are −mean ln of the Eq. 22 probability of the chosen link (never negative) and are no longer
   appended to the Pharaoh text: `train --scores` writes `PREFIX.<dir>.scores`, `align --scores` writes
   `OUTPUT.scores`, Python has `Alignments.score(i)` and `Alignments.write_scores(path)`. `--score-model`
