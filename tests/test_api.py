@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import subprocess
+import warnings
 
 import eflomalr
 import pytest
@@ -34,12 +35,12 @@ def test_train_sources_agree(model, corpus, corpus_files, joined_file):
 @pytest.mark.parametrize("exact", [False, True])
 def test_thread_count_does_not_change_output(corpus, exact):
     src, tgt, _ = corpus
-    outs = {
-        eflomalr.train(src, tgt, threads=t, exact=exact, scores=True, **FAST)
-        .alignments(direction="fwd")
-        .to_bytes()
-        for t in (1, 2, 5)
-    }
+    outs = set()
+    for t in (1, 2, 5):
+        al = eflomalr.train(src, tgt, threads=t, exact=exact, scores=True, **FAST).alignments(
+            direction="fwd"
+        )
+        outs.add((al.to_bytes(), tuple(al.score(i) for i in range(len(al)))))
     assert len(outs) == 1
 
 
@@ -122,7 +123,11 @@ def test_options_change_the_result(corpus):
         args = {**FAST, **kw}
         return eflomalr.train(src, tgt, directions="fwd", scores=True, threads=2, **args)
 
-    base = run().alignments().to_bytes()
+    def scores(m):
+        al = m.alignments()
+        return [al.score(i) for i in range(len(al))]
+
+    base = scores(run())
     for kw in (
         {"seed": 2},
         {"model": 1},
@@ -134,11 +139,10 @@ def test_options_change_the_result(corpus):
         {"lex_alpha": 0.01},
         {"jump_alpha": 1.0},
         {"fert_alpha": 2.0},
-        {"exact": True},
-        {"accumulate": True},
-        {"score_model": 1},
+        {"exact": False},
+        {"accumulate": False},
     ):
-        assert run(**kw).alignments().to_bytes() != base, kw
+        assert scores(run(**kw)) != base, kw
     m = run(ibm1_iters=3, hmm_iters=2, fert_iters=1)
     assert m.iterations == (3, 2, 1)
     assert run(model=1).iterations[1:] == (0, 0)
@@ -162,10 +166,29 @@ def test_scores(corpus, tmp_path):
     m = eflomalr.train(src, tgt, directions="fwd", scores=True, **FAST)
     m.write_alignments(tmp_path / "s.out", direction="fwd")
     text = lines(tmp_path / "s.out")
-    assert len(text) == len(src) and all(" ||| " in t for t in text)
-    assert isinstance(m.alignments().score(0), float)
+    assert len(text) == len(src) and not any("|||" in t for t in text)
+    al = m.alignments()
+    assert isinstance(al.score(0), float)
+    al.write_scores(tmp_path / "s.scores")
+    written = lines(tmp_path / "s.scores")
+    assert [float(x) for x in written] == [al.score(i) for i in range(len(src))]
+    assert all(float(x) >= 0 for x in written)
     plain = eflomalr.train(src, tgt, directions="fwd", **FAST)
-    assert m.alignments().to_list() == plain.alignments().to_list()
+    assert al.to_list() == plain.alignments().to_list()
+    assert plain.alignments().score(0) is None
+    with pytest.raises(ValueError, match="no scores"):
+        plain.alignments().write_scores(tmp_path / "none")
+
+
+def test_accumulate_above_the_limit_warns_or_refuses(corpus):
+    src, tgt, _ = corpus
+    last = eflomalr.train(src, tgt, accumulate=False, scores=True, **FAST)
+    with pytest.warns(RuntimeWarning, match="last sweep"):
+        over = eflomalr.train(src, tgt, accumulate_limit=0, scores=True, **FAST)
+    assert over.alignments(direction="fwd").to_bytes() == last.alignments(direction="fwd").to_bytes()
+    assert over.training_warnings and "Eq. 22" in over.training_warnings[0]
+    with pytest.raises(ValueError, match="accumulate"):
+        eflomalr.train(src, tgt, accumulate=True, accumulate_limit=0, **FAST)
 
 
 def test_max_len_keeps_line_correspondence(corpus):
@@ -249,7 +272,6 @@ def test_callback_exception_stops_training(corpus):
         ({"null_prior": float("nan")}, ValueError, "null_prior"),
         ({"null_prior": 1.0}, ValueError, "null"),
         ({"lex_alpha": 0.0}, ValueError, "alpha"),
-        ({"score_model": 0}, ValueError, "score_model"),
         ({"callback": 3}, TypeError, "callback"),
         ({"priors": 3}, TypeError, "priors"),
         ({"accumulate": True, "accumulate_limit": 0}, ValueError, "accumulate"),
@@ -355,7 +377,7 @@ def test_align_with_model(model, corpus):
         new.to_bytes()
     )
     scored = model.align_many(src[:100], tgt[:100], direction="fwd", seed=2, scores=True)
-    assert scored.to_bytes() != new.to_bytes() and scored.score(0) is not None
+    assert scored.score(0) >= 0 and new.score(0) is None
     # a direction alone equals that direction of the symmetrised call's input
     fwd = model.align_many(src[:100], tgt[:100], direction="fwd")
     inv = model.align_many(src[:100], tgt[:100], direction="inv")
@@ -389,7 +411,7 @@ def test_align_many_inputs(model, corpus, corpus_files, joined_file):
     with pytest.raises(ValueError, match="fast"):
         model.align_many(src, tgt, direction="fwd", fast=True, scores=True)
     with pytest.raises(ValueError, match="fast"):
-        model.align_many(src, tgt, fast=True, exact=True)
+        model.align_many(src, tgt, fast=True, exact=False)
     with pytest.raises(ValueError, match="samplers"):
         model.align_many(src, tgt, samplers=0)
 
@@ -522,8 +544,10 @@ def test_symmetrize_matches_atools(model, tmp_path, atools_binary):
             {"ibm1_iters": 4, "hmm_iters": 3, "fert_iters": 5, "null_prior": 0.3},
             ["-1", "4", "-2", "3", "-3", "5", "--null-prior", "0.3"],
         ),
-        ({"exact": True, "scores": True, "score_model": 1}, ["--exact", "--scores", "-M", "1"]),
+        ({"exact": False, "scores": True}, ["--block-sampler", "--scores"]),
         ({"accumulate": True, "max_len": 6}, ["--accumulate", "--max-len", "6"]),
+        ({"accumulate": False}, ["--no-accumulate"]),
+        ({"accumulate_limit": 0}, ["--accumulate-limit", "0"]),
         (
             {"lowercase": False, "source_prefix": 2, "target_suffix": 1},
             ["--no-lowercase", "--source-prefix", "2", "--target-suffix", "1"],
@@ -550,9 +574,16 @@ def test_identical_to_native_binary(joined_file, native_binary, tmp_path, kwargs
         ],
         check=True,
     )
-    py = eflomalr.train(joined_file, threads=3, **kwargs)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        py = eflomalr.train(joined_file, threads=3, **kwargs)
     for d in ("fwd", "inv"):
         assert (tmp_path / f"n.{d}.pharaoh").read_bytes() == py.alignments(direction=d).to_bytes()
+        if kwargs.get("scores"):
+            py.alignments(direction=d).write_scores(tmp_path / f"p.{d}.scores")
+            assert (tmp_path / f"n.{d}.scores").read_bytes() == (
+                tmp_path / f"p.{d}.scores"
+            ).read_bytes()
     assert (tmp_path / "n.union.pharaoh").read_bytes() == py.alignments(
         symmetrize="union"
     ).to_bytes()

@@ -17,7 +17,7 @@ use eflomal_core::io::{Direction, Model};
 use eflomal_core::model::Hyper;
 use eflomal_core::pipeline::{
     align, align_fast, corpus_warnings, symmetrize_pharaoh, train, with_threads, AlignConfig,
-    Directions, Progress, TrainConfig, Trained,
+    format_scores, Directions, Progress, TrainConfig, Trained,
 };
 use eflomal_core::priors::{make_priors, PriorSet};
 use eflomal_core::segment::{
@@ -157,22 +157,22 @@ struct SamplingArgs {
     /// Model 3 (fertility) iterations (eflomal `-3`).
     #[arg(short = '3', long, value_name = "N")]
     fert_iters: Option<usize>,
-    /// Use the exact sequential sampler for every chain (slower; the default samples each
-    /// chain in parallel blocks, with a different but equally deterministic result).
+    /// Sample each chain in parallel blocks (faster on many cores) instead of the exact
+    /// sequential sampler of the paper (§2.3, the default). The block sampler reads the counts
+    /// of the round start: an approximation with a different but equally deterministic result.
     #[arg(long)]
-    exact: bool,
-    /// Decode from the conditionals of every sweep of the last model plus the final pass
-    /// instead of the final pass alone (often a little better; needs Σ J·(I+1) floats per
-    /// sampler and direction, refused above --accumulate-limit).
+    block_sampler: bool,
+    /// Require decoding from the average of the conditionals of every sweep of the last model
+    /// (paper Eq. 22, which is the default while it fits --accumulate-limit); fail instead of
+    /// falling back to each sampler's last sweep when it does not fit.
     #[arg(long)]
     accumulate: bool,
-    /// Memory limit of --accumulate in MB.
-    #[arg(
-        long,
-        value_name = "MB",
-        default_value_t = 4096,
-        requires = "accumulate"
-    )]
+    /// Decode from each sampler's last sweep alone (Eq. 22 with t0 = T; no extra memory).
+    #[arg(long, conflicts_with = "accumulate")]
+    no_accumulate: bool,
+    /// Memory the accumulated conditionals may need, in MB (Σ J·(I+1) floats per sampler and
+    /// direction).
+    #[arg(long, value_name = "MB", default_value_t = 4096)]
     accumulate_limit: u64,
 }
 
@@ -183,7 +183,7 @@ struct TrainArgs {
     /// Target text, line-aligned with INPUT.
     tgt: Option<PathBuf>,
     /// Output prefix: writes PREFIX.fwd.pharaoh, PREFIX.inv.pharaoh and
-    /// PREFIX.<method>.pharaoh for every --symmetrize. Without it the single direction chosen
+    /// PREFIX.<method>.pharaoh for every --symmetrize (and PREFIX.<dir>.scores). Without it the single direction chosen
     /// by --directions is written to standard output.
     #[arg(short, long)]
     output: Option<PathBuf>,
@@ -227,13 +227,11 @@ struct TrainArgs {
     /// grow-diag-final, grow-diag-final-and. Needs both directions and --output.
     #[arg(short = 's', long)]
     symmetrize: Vec<Method>,
-    /// Append ` ||| score` (negative mean log probability per target token) to the
-    /// directional lines (eflomal `-F`/`-R` write separate files).
+    /// Write PREFIX.<dir>.scores (needs --output): per line the mean over the target tokens
+    /// of -ln P(chosen link) under the averaged conditionals (paper Eq. 22), one number per
+    /// line, 0 for a pair without words on both sides.
     #[arg(long)]
     scores: bool,
-    /// Model used for the scores (eflomal `-M`; default --model).
-    #[arg(short = 'M', long, value_name = "N")]
-    score_model: Option<u8>,
     /// Save the trained model here (for `eflomalr align`).
     #[arg(long)]
     save: Option<PathBuf>,
@@ -260,7 +258,8 @@ struct AlignArgs {
     /// Which direction to write without --symmetrize.
     #[arg(long, value_enum, default_value = "fwd")]
     direction: OneDir,
-    /// Append ` ||| score` to each line (not with --fast).
+    /// Write OUTPUT.scores (needs --output, one direction; not with --fast): the score of each
+    /// line as in `train --scores`.
     #[arg(long)]
     scores: bool,
     /// Worker threads (0 = all cores). The output never depends on it.
@@ -270,7 +269,7 @@ struct AlignArgs {
     sampling: SamplingArgs,
     /// Deterministic decode without sampling: the posterior of the Model-2 HMM with the
     /// model's counts as parameters (fast; works on any number of sentences).
-    #[arg(long, conflicts_with_all = ["scores", "exact", "accumulate"])]
+    #[arg(long, conflicts_with_all = ["scores", "block_sampler", "accumulate", "no_accumulate"])]
     fast: bool,
     /// No progress output.
     #[arg(short, long)]
@@ -441,6 +440,16 @@ fn read_priors(path: &Path) -> R<PriorSet> {
     Ok(PriorSet::parse(&bytes).map_err(|e| format!("{}: {e}", path.display()))?)
 }
 
+impl SamplingArgs {
+    fn accumulate_mode(&self) -> Option<bool> {
+        match (self.accumulate, self.no_accumulate) {
+            (true, _) => Some(true),
+            (_, true) => Some(false),
+            _ => None,
+        }
+    }
+}
+
 fn iters(s: &SamplingArgs) -> [Option<usize>; 3] {
     [s.ibm1_iters, s.hmm_iters, s.fert_iters]
 }
@@ -486,6 +495,9 @@ fn cmd_train(a: TrainArgs) -> R<()> {
     if a.output.is_none() && dirs == Directions::Both {
         return Err("without --output choose one direction with --directions fwd|inv".into());
     }
+    if a.scores && a.output.is_none() {
+        return Err("--scores needs --output (the scores go to PREFIX.<dir>.scores)".into());
+    }
     let opts = a.text.options()?;
     let segment = a.segment.segment();
     let priors = a.priors.as_deref().map(read_priors).transpose()?;
@@ -503,11 +515,10 @@ fn cmd_train(a: TrainArgs) -> R<()> {
         length: a.sampling.length,
         iters: iters(&a.sampling),
         scores: a.scores,
-        exact: a.sampling.exact,
-        score_model: a.score_model,
+        exact: !a.sampling.block_sampler,
         priors: priors.map(Arc::new),
         keep_model: a.save.is_some(),
-        accumulate: a.sampling.accumulate,
+        accumulate: a.sampling.accumulate_mode(),
         accumulate_limit: a.sampling.accumulate_limit << 20,
     };
     cfg.validate()?;
@@ -549,6 +560,9 @@ fn cmd_train(a: TrainArgs) -> R<()> {
         Ok(out)
     })?;
     reporter.finish()?;
+    for w in &out.warnings {
+        eprintln!("eflomalr: warning: {w}");
+    }
     match &a.output {
         None => write_out(
             &None,
@@ -563,6 +577,11 @@ fn cmd_train(a: TrainArgs) -> R<()> {
                     timing::time(Phase::Write, || {
                         write_file(&with_suffix(prefix, &format!(".{}.pharaoh", d.name())), t)
                     })?;
+                }
+                if let Some(sc) = out.scores(d) {
+                    let mut text = Vec::new();
+                    format_scores(sc, &mut text);
+                    write_file(&with_suffix(prefix, &format!(".{}.scores", d.name())), &text)?;
                 }
             }
             if let (Some(f), Some(i)) = (&out.fwd, &out.inv) {
@@ -614,6 +633,9 @@ fn cmd_align(a: AlignArgs) -> R<()> {
     if a.symmetrize.is_some() && model.directions() != Some(Directions::Both) {
         return Err("--symmetrize needs a model of both directions".into());
     }
+    if a.scores && (a.symmetrize.is_some() || a.output.is_none()) {
+        return Err("--scores needs --output and one direction (no --symmetrize)".into());
+    }
     let cfg = AlignConfig {
         directions: Some(directions),
         seed: a.sampling.seed,
@@ -621,12 +643,12 @@ fn cmd_align(a: AlignArgs) -> R<()> {
         length: Some(a.sampling.length),
         iters: iters(&a.sampling),
         scores: a.scores,
-        exact: a.sampling.exact,
-        accumulate: a.sampling.accumulate,
+        exact: !a.sampling.block_sampler,
+        accumulate: a.sampling.accumulate_mode(),
         accumulate_limit: Some(a.sampling.accumulate_limit << 20),
     };
     let quiet = a.quiet;
-    let text = with_threads(a.threads, || -> R<Vec<u8>> {
+    let (text, scores) = with_threads(a.threads, || -> R<(Vec<u8>, Option<Vec<f64>>)> {
         let t0 = Instant::now();
         let bitext = read_bitext(input, &tgt, &model.options.text)?;
         if !quiet {
@@ -643,19 +665,34 @@ fn cmd_align(a: AlignArgs) -> R<()> {
             };
             align(&model, &bitext, &cfg, &progress)?
         };
+        for w in &out.warnings {
+            eprintln!("eflomalr: warning: {w}");
+        }
         if !quiet {
             eprintln!("aligned, {:.1} s", t0.elapsed().as_secs_f64());
         }
         Ok(match a.symmetrize {
-            Some(m) => symmetrize_pharaoh(
-                out.fwd.as_ref().expect("fwd"),
-                out.inv.as_ref().expect("inv"),
-                m,
-            )?,
-            None => out.fwd.or(out.inv).expect("one direction"),
+            Some(m) => (
+                symmetrize_pharaoh(
+                    out.fwd.as_ref().expect("fwd"),
+                    out.inv.as_ref().expect("inv"),
+                    m,
+                )?,
+                None,
+            ),
+            None => (
+                out.fwd.or(out.inv).expect("one direction"),
+                out.fwd_scores.or(out.inv_scores),
+            ),
         })
     })?;
-    write_out(&a.output, &text)
+    write_out(&a.output, &text)?;
+    if let (Some(sc), Some(path)) = (scores, &a.output) {
+        let mut buf = Vec::new();
+        format_scores(&sc, &mut buf);
+        write_file(&with_suffix(path, ".scores"), &buf)?;
+    }
+    Ok(())
 }
 
 fn cmd_symmetrize(a: SymArgs) -> R<()> {

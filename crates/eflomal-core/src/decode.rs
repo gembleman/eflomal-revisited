@@ -1,7 +1,10 @@
-//! The final decode pass: for every target token, the
-//! normalised conditional of each sampler at its final state (computed without changing the
-//! state), summed over the samplers; the link is the argmax over the source positions and ε
-//! (ties to the lowest position, ε counting as position I; an ε argmax gives no link).
+//! The final decode pass (Eq. 22 of the paper): for every target token, the average over the
+//! samplers of its normalised conditional P(a_j = i | a^(-j)): the chains' accumulated
+//! conditionals of every sweep of the last model ([`Chain::acc`]) or, without them, each
+//! chain's conditional at its final state (Eq. 22 with t0 = T, computed without changing the
+//! state). The link is the argmax over the source positions and ε (ties to the lowest
+//! position, ε counting as position I; an ε argmax gives no link); the sentence's score is the
+//! mean over its target tokens of −ln of the chosen link's probability.
 //!
 //! The pass is read-only, so sentences are decoded in parallel; each sentence's line is a
 //! pure function of the chains, and lines are concatenated in sentence order, so the output
@@ -62,43 +65,38 @@ impl Counts for Without<'_> {
 /// depend on the thread count; the output would not either way).
 const CHUNK: usize = 2048;
 
-/// Decode one direction from its N chains and write its Pharaoh text, links in the corpus's
-/// source-target order, one line per pair (empty for pairs without links). With `scores`,
-/// each line gets ` ||| score`. `model` is the model whose conditional gives the
-/// links, `score_model` the one whose conditional gives the scores (the chains must have the
-/// jump counts and fertility tables it needs). Chains with accumulated conditionals
-/// ([`Chain::acc`]) add them to the final pass's distribution of each token.
-pub fn decode(
-    view: &View<'_>,
-    chains: &[Chain],
-    p: &Params,
-    model: u8,
-    score_model: u8,
-    scores: bool,
-) -> Vec<u8> {
-    join_parts(decode_parts(view, chains, p, model, score_model, scores))
+/// A direction's decoded text (Pharaoh, links in the corpus's source-target order, one line
+/// per pair, empty for pairs without links) and the score of each pair (0 for a pair
+/// without words on both sides).
+#[derive(Clone, Debug, Default)]
+pub struct Decoded {
+    pub text: Vec<u8>,
+    pub scores: Vec<f64>,
+}
+
+/// Decode one direction from its N chains. `model` is the model whose conditional gives the
+/// links of chains without accumulated conditionals ([`Chain::acc`]).
+pub fn decode(view: &View<'_>, chains: &[Chain], p: &Params, model: u8) -> Decoded {
+    join_parts(decode_parts(view, chains, p, model))
 }
 
 /// Join the parts of [`decode_parts`] into one text, freeing each part as soon as it is
 /// copied (the text is never held twice).
-pub fn join_parts(parts: Vec<Vec<u8>>) -> Vec<u8> {
-    let mut out = Vec::with_capacity(parts.iter().map(Vec::len).sum());
+pub fn join_parts(parts: Vec<Decoded>) -> Decoded {
+    let mut out = Decoded {
+        text: Vec::with_capacity(parts.iter().map(|d| d.text.len()).sum()),
+        scores: Vec::with_capacity(parts.iter().map(|d| d.scores.len()).sum()),
+    };
     for part in parts {
-        out.extend_from_slice(&part);
+        out.text.extend_from_slice(&part.text);
+        out.scores.extend_from_slice(&part.scores);
     }
     out
 }
 
 /// [`decode`] without the final join: the text as consecutive parts (one per work item), so
 /// that the caller can free the chains before joining them ([`join_parts`]).
-pub fn decode_parts(
-    view: &View<'_>,
-    chains: &[Chain],
-    p: &Params,
-    model: u8,
-    score_model: u8,
-    scores: bool,
-) -> Vec<Vec<u8>> {
+pub fn decode_parts(view: &View<'_>, chains: &[Chain], p: &Params, model: u8) -> Vec<Decoded> {
     assert!(!chains.is_empty());
     let k_n = view.len();
     // with accumulated conditionals (`--accumulate`)
@@ -107,9 +105,9 @@ pub fn decode_parts(
     (0..k_n.div_ceil(CHUNK))
         .into_par_iter()
         .map(|c| {
-            let mut out = Vec::new();
+            let mut out = Decoded::default();
             let mut sc = SentenceScratch::default();
-            if model.max(score_model) >= 2 {
+            if acc_off.is_none() && model >= 2 {
                 sc.jts = chains
                     .iter()
                     .map(|ch| {
@@ -123,10 +121,7 @@ pub fn decode_parts(
             }
             for k in c * CHUNK..((c + 1) * CHUNK).min(k_n) {
                 crate::cancel::check();
-                let models = [model, if scores { score_model } else { model }];
-                decode_sentence(
-                    view, chains, p, models, acc_off, k, scores, &mut sc, &mut out,
-                );
+                decode_sentence(view, chains, p, model, acc_off, k, &mut sc, &mut out);
             }
             out
         })
@@ -216,35 +211,35 @@ fn decode_sentence(
     view: &View<'_>,
     chains: &[Chain],
     p: &Params,
-    [model, score_model]: [u8; 2],
+    model: u8,
     acc_off: Option<&[usize]>,
     k: usize,
-    scores: bool,
     sc: &mut SentenceScratch,
-    out: &mut Vec<u8>,
+    out: &mut Decoded,
 ) {
     let off = view.tgt.offsets();
     let (src, tgt) = view.pair(k);
     let i_len = src.len();
     sc.links.clear();
-    let mut score = 0.0f64;
+    let mut ln_sum = 0.0f64;
     if !tgt.is_empty() && i_len > 0 {
+        let top = model;
+        let frozen: &[Chain] = if acc_off.is_some() { &[] } else { chains };
         sc.acc.resize(i_len + 1, 0.0);
         sc.w.resize(i_len + 1, 0.0);
         sc.phi.resize(chains.len(), Vec::new());
-        let top = model.max(score_model);
         if top >= 3 {
-            for (ch, phi) in chains.iter().zip(sc.phi.iter_mut()) {
+            for (ch, phi) in frozen.iter().zip(sc.phi.iter_mut()) {
                 sentence_fertility(i_len, &ch.align[off[k]..off[k + 1]], phi);
             }
         }
-        let gathered = sc.g.index(src, tgt);
+        let gathered = !frozen.is_empty() && sc.g.index(src, tgt);
         let rows = sc.g.rows();
         sc.mats.resize(chains.len(), Vec::new());
         sc.rds.resize(chains.len(), Vec::new());
         sc.rrs.resize(chains.len(), Vec::new());
         if gathered {
-            for ((ch, phi), rr) in chains.iter().zip(&sc.phi).zip(&mut sc.rrs) {
+            for ((ch, phi), rr) in frozen.iter().zip(&sc.phi).zip(&mut sc.rrs) {
                 rr.clear();
                 if top >= 3 {
                     rr.extend(
@@ -254,7 +249,7 @@ fn decode_sentence(
                     );
                 }
             }
-            for ((ch, mat), rd) in chains.iter().zip(sc.mats.iter_mut()).zip(&mut sc.rds) {
+            for ((ch, mat), rd) in frozen.iter().zip(sc.mats.iter_mut()).zip(&mut sc.rds) {
                 sc.g.fill(&ch.lex, mat);
                 rd.clear();
                 rd.extend(
@@ -266,7 +261,7 @@ fn decode_sentence(
         }
         for (j, &f) in tgt.iter().enumerate() {
             sc.acc.fill(0.0);
-            for (((((ch, phi), mat), rd), rr), jt) in chains
+            for (((((ch, phi), mat), rd), rr), jt) in frozen
                 .iter()
                 .zip(sc.phi.iter_mut())
                 .zip(sc.mats.iter_mut())
@@ -348,22 +343,9 @@ fn decode_sentence(
                 };
                 let gat = gathered.then(|| (&mat[at..at + rows], &sc.g.sidx[..], &rd[..], &rr[..]));
                 weights(without(model), gat, p, model, &tok, &mut sc.w);
-                let (ln_total, inv) = weights_total(without(model), gat, p, model, &tok, &mut sc.w);
+                let (_, inv) = weights_total(without(model), gat, p, model, &tok, &mut sc.w);
                 for (acc, &w) in sc.acc.iter_mut().zip(&sc.w) {
                     *acc += w * inv;
-                }
-                if let (Some(ao), true) = (acc_off, i_len > 0) {
-                    let at = ao[k] + j * (i_len + 1);
-                    for (acc, &x) in sc.acc.iter_mut().zip(&ch.acc[at..at + i_len + 1]) {
-                        *acc += x;
-                    }
-                }
-                if score_model == model {
-                    score += ln_total;
-                } else {
-                    weights(without(score_model), gat, p, score_model, &tok, &mut sc.w);
-                    score +=
-                        weights_total(without(score_model), gat, p, score_model, &tok, &mut sc.w).0;
                 }
                 if top >= 3 && old != EPS {
                     phi[old as usize] += 1;
@@ -379,12 +361,22 @@ fn decode_sentence(
                     rd[di_old] = r_with;
                 }
             }
+            if let Some(ao) = acc_off {
+                let at = ao[k] + j * (i_len + 1);
+                for ch in chains {
+                    for (acc, &x) in sc.acc.iter_mut().zip(&ch.acc[at..at + i_len + 1]) {
+                        *acc += x;
+                    }
+                }
+            }
             let mut best = 0;
             for i in 1..=i_len {
                 if sc.acc[i] > sc.acc[best] {
                     best = i;
                 }
             }
+            let total: f32 = sc.acc.iter().sum();
+            ln_sum += f64::from(sc.acc[best] / total).ln();
             if best < i_len {
                 let (i, j) = (best as u32, j as u32);
                 sc.links.push(match view.direction {
@@ -393,15 +385,15 @@ fn decode_sentence(
                 });
             }
         }
-        score = -score / (tgt.len() as f64 * chains.len() as f64);
     }
     sc.links.sort_unstable();
-    crate::symmetrize::format_links(&sc.links, out);
-    if scores {
-        use std::io::Write;
-        let _ = write!(out, " ||| {score}");
-    }
-    out.push(b'\n');
+    crate::symmetrize::format_links(&sc.links, &mut out.text);
+    out.text.push(b'\n');
+    out.scores.push(if tgt.is_empty() || i_len == 0 {
+        0.0
+    } else {
+        0.0 - ln_sum / tgt.len() as f64
+    });
 }
 
 #[cfg(test)]
@@ -529,47 +521,84 @@ mod tests {
         )
         .unwrap();
         for dir in [Direction::Forward, Direction::Inverse] {
-            let v = b.view(dir);
-            let cfg = ChainConfig {
-                seed: 1,
-                hyper: Hyper::default(),
-                iters: [3, 3, 3],
-                sampler: 0,
-                priors: None,
-                accumulate: false,
-            };
-            let chains: Vec<_> = (0..2)
-                .map(|s| {
-                    run_chain(
-                        &v,
-                        &ChainConfig {
-                            sampler: s,
-                            ..cfg.clone()
-                        },
-                        &|_| {},
-                    )
-                })
-                .collect();
-            let p = Params::new(&cfg.hyper, v.tgt.n_types() - 1);
-            let text = decode(&v, &chains, &p, 3, 3, true);
-            let lines: Vec<&[u8]> = text.split(|&c| c == b'\n').collect();
-            assert_eq!(lines.len(), 5, "{}", String::from_utf8_lossy(&text));
-            // a pair with an empty side contributes nothing: no links and score 0
-            let (empty_tgt, empty_src) = match dir {
-                Direction::Forward => (3, 1),
-                Direction::Inverse => (1, 3),
-            };
-            assert_eq!(lines[empty_tgt], b" ||| 0");
-            assert_eq!(lines[empty_src], b" ||| 0");
-            // links are within bounds and in source-target order
-            for (k, l) in lines[..4].iter().enumerate() {
-                let body = &l[..l.windows(5).position(|w| w == b" ||| ").unwrap()];
-                for link in crate::symmetrize::parse_line(body).unwrap() {
-                    assert!((link.0 as usize) < b.source.line_len(k));
-                    assert!((link.1 as usize) < b.target.line_len(k));
+            for accumulate in [false, true] {
+                let v = b.view(dir);
+                let cfg = ChainConfig {
+                    seed: 1,
+                    hyper: Hyper::default(),
+                    iters: [3, 3, 3],
+                    sampler: 0,
+                    priors: None,
+                    accumulate,
+                };
+                let chains: Vec<_> = (0..2)
+                    .map(|s| {
+                        run_chain(
+                            &v,
+                            &ChainConfig {
+                                sampler: s,
+                                ..cfg.clone()
+                            },
+                            &|_| {},
+                        )
+                    })
+                    .collect();
+                let p = Params::new(&cfg.hyper, v.tgt.n_types() - 1);
+                let d = decode(&v, &chains, &p, 3);
+                let text = &d.text;
+                let lines: Vec<&[u8]> = text.split(|&c| c == b'\n').collect();
+                assert_eq!(lines.len(), 5, "{}", String::from_utf8_lossy(text));
+                assert!(!text.windows(3).any(|w| w == b"|||"));
+                assert_eq!(d.scores.len(), 4);
+                let (empty_tgt, empty_src) = match dir {
+                    Direction::Forward => (3, 1),
+                    Direction::Inverse => (1, 3),
+                };
+                for e in [empty_tgt, empty_src] {
+                    assert_eq!(lines[e], b"");
+                    assert_eq!(d.scores[e], 0.0);
+                }
+                for (k, l) in lines[..4].iter().enumerate() {
+                    for link in crate::symmetrize::parse_line(l).unwrap() {
+                        assert!((link.0 as usize) < b.source.line_len(k));
+                        assert!((link.1 as usize) < b.target.line_len(k));
+                    }
+                    let sc = d.scores[k];
+                    assert!(sc.is_finite() && sc.is_sign_positive(), "score {sc}");
                 }
             }
         }
         let _ = (chain_of, Rng::new(1, Stream::Align));
+    }
+
+    /// With accumulated conditionals the average is over the sweeps and samplers: the score
+    /// of a one-token pair is −ln of its chosen link's mean conditional.
+    #[test]
+    fn accumulated_score_is_the_negative_log_of_the_averaged_probability() {
+        let b = Bitext::from_pair_bytes(b"a b\na b\n", b"x y\nx y\n", &TextOptions::default())
+            .unwrap();
+        let v = b.view(Direction::Forward);
+        let cfg = ChainConfig {
+            seed: 5,
+            hyper: Hyper::default(),
+            iters: [2, 2, 3],
+            sampler: 0,
+            priors: None,
+            accumulate: true,
+        };
+        let chains = vec![run_chain(&v, &cfg, &|_| {})];
+        let p = Params::new(&cfg.hyper, v.tgt.n_types() - 1);
+        let d = decode(&v, &chains, &p, 3);
+        let ao = acc_offsets(&v);
+        for k in 0..2 {
+            let mut ln = 0.0f64;
+            for tok in chains[0].acc[ao[k]..ao[k + 1]].chunks(3) {
+                let total: f32 = tok.iter().sum();
+                assert!((total - 3.0).abs() < 1e-4, "one conditional per sweep");
+                let best = tok.iter().cloned().fold(0.0f32, f32::max);
+                ln += f64::from(best / total).ln();
+            }
+            assert!((d.scores[k] - (0.0 - ln / 2.0)).abs() < 1e-12);
+        }
     }
 }

@@ -26,7 +26,9 @@ class Alignments:
     def pharaoh(self, i: int) -> str:
         """Pharaoh-format line of alignment ``i`` (no score)."""
     def score(self, i: int) -> float | None:
-        """The ``||| score`` of line ``i``, or ``None`` without scores."""
+        """The score of line ``i``, or ``None`` without scores."""
+    def write_scores(self, path: _Path) -> None:
+        """Write the scores, one number per line."""
     def to_list(self) -> list[list[_Link]]:
         """All alignments as a list of lists."""
     def to_bytes(self) -> bytes:
@@ -76,7 +78,7 @@ class Model:
         threads: int,
         scores: bool,
         fast: bool,
-        sampling: tuple[int | None, int | None, float, _Iters, bool, bool, int],
+        sampling: tuple[int | None, int | None, float, _Iters, bool, bool | None, int],
         progress: _Progress | None = None,
     ) -> Alignments: ...
 
@@ -94,9 +96,8 @@ def train(
     priors: str | None,
     text: _Text,
     scores: bool,
-    score_model: int | None,
     exact: bool,
-    accumulate: bool,
+    accumulate: bool | None,
     accumulate_limit: int,
     segment: str = "auto",
     progress: _Progress | None = None,

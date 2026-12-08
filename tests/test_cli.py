@@ -52,8 +52,10 @@ def test_train_align_symmetrize_makepriors(tmp_path, corpus_files, corpus, capsy
         == 0
     )
     assert dest.read_bytes() == m.align_many(a, b, direction="inv").to_bytes()
-    assert main(["align", str(model_path), str(a), str(b), "--scores", "-o", str(dest)]) == 0
-    assert all(" ||| " in ln for ln in dest.read_text().split("\n")[:-1])
+    assert main(["align", str(model_path), str(a), str(b), "--scores", "-o", str(dest), "-q"]) == 0
+    assert not any("|||" in ln for ln in dest.read_text().split("\n"))
+    scores = (tmp_path / "al.out.scores").read_text().split("\n")[:-1]
+    assert len(scores) == len(src) and all(float(x) >= 0 for x in scores)
     assert main(["align", str(model_path), str(a), str(b), "--fast", "-o", str(dest)]) == 0
     assert dest.read_bytes() == m.align_many(a, b, direction="fwd", fast=True).to_bytes()
 
@@ -123,7 +125,9 @@ def test_progress_is_logged(tmp_path, joined_file, caplog):
         (["train", "{j}", "--directions", "fwd", "--log"], "needs --output"),
         (["train", "{j}", "-o", "{p}", "-m", "4"], "model"),
         (["train", "{j}", "-o", "{p}", "-n", "0"], "samplers"),
-        (["train", "{j}", "-o", "{p}", "--accumulate-limit", "5"], "--accumulate"),
+        (["train", "{j}", "--directions", "fwd", "--scores"], "--scores needs --output"),
+        (["train", "{j}", "-o", "{p}", "--accumulate", "--no-accumulate"], "exclude each other"),
+        (["train", "{j}", "-o", "{p}", "--accumulate", "--accumulate-limit", "0"], "--accumulate"),
         (["train", "/nonexistent/file", "-o", "{p}"], "/nonexistent/file"),
         (["train", "{j}", "-o", "{p}", "-p", "/nonexistent/priors"], "/nonexistent/priors"),
         (["align", "/nonexistent/model", "{j}"], "/nonexistent/model"),
@@ -171,19 +175,30 @@ def test_cli_equals_native_binary(tmp_path, joined_file, native_binary):
         check=True,
     )
     assert main([*args, "-o", str(tmp_path / "p"), "--save", str(tmp_path / "p.m")]) == 0
-    for ext in ("fwd.pharaoh", "inv.pharaoh", "union.pharaoh", "grow-diag.pharaoh", "m"):
+    for ext in (
+        "fwd.pharaoh",
+        "inv.pharaoh",
+        "fwd.scores",
+        "inv.scores",
+        "union.pharaoh",
+        "grow-diag.pharaoh",
+        "m",
+    ):
         assert (tmp_path / f"n.{ext}").read_bytes() == (tmp_path / f"p.{ext}").read_bytes(), ext
     for extra in (
         ["-s", "union"],
         ["--direction", "inv", "--scores"],
         ["--fast"],
         ["--seed", "9", "-n", "1"],
-        ["--exact", "-1", "2", "-2", "2", "-3", "2"],
+        ["--block-sampler", "-1", "2", "-2", "2", "-3", "2"],
+        ["--no-accumulate"],
     ):
         al = ["align", str(tmp_path / "n.m"), str(joined_file), "-q", *extra]
         subprocess.run([str(native_binary), *al, "-o", str(tmp_path / "na")], check=True)
         assert main([*al, "-o", str(tmp_path / "pa")]) == 0
         assert (tmp_path / "na").read_bytes() == (tmp_path / "pa").read_bytes(), extra
+        if "--scores" in extra:
+            assert (tmp_path / "na.scores").read_bytes() == (tmp_path / "pa.scores").read_bytes()
 
 
 def test_stdin_input(tmp_path, joined_file, native_binary):

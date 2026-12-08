@@ -20,7 +20,8 @@ use eflomal_core::hmm::FastModel;
 use eflomal_core::io::{Direction, Model, ModelError};
 use eflomal_core::model::Hyper;
 use eflomal_core::pipeline::{
-    align as core_align, align_fast_with, corpus_warnings, symmetrize_pharaoh, train as core_train,
+    align as core_align, align_fast_with, corpus_warnings, format_scores, symmetrize_pharaoh,
+    train as core_train,
     with_threads, AlignConfig, Directions, Progress, TrainConfig, Trained,
 };
 use eflomal_core::priors::{make_priors as core_make_priors, PriorSet};
@@ -325,12 +326,14 @@ fn parse_links(line: &[u8]) -> Links {
 #[pyclass(name = "Alignments", module = "eflomalr._core", frozen)]
 struct PyAlignments {
     text: Vec<u8>,
+    /// The score of every line, if the run kept them.
+    scores: Option<Vec<f64>>,
     /// Start offset of every line, plus the end of the text.
     bounds: Vec<usize>,
 }
 
 impl PyAlignments {
-    fn from_text(text: Vec<u8>) -> Self {
+    fn from_parts(text: Vec<u8>, scores: Option<Vec<f64>>) -> Self {
         let mut bounds = vec![0];
         bounds.extend(
             text.iter()
@@ -341,7 +344,11 @@ impl PyAlignments {
         if *bounds.last().unwrap() != text.len() {
             bounds.push(text.len());
         }
-        PyAlignments { text, bounds }
+        PyAlignments {
+            text,
+            scores,
+            bounds,
+        }
     }
 
     fn n(&self) -> usize {
@@ -400,16 +407,22 @@ impl PyAlignments {
         Ok(String::from_utf8(out).expect("ascii"))
     }
 
-    /// The score of line `i` (the number after ` ||| `), or `None` without scores.
+    /// The score of line `i`, or `None` without scores: the mean over the target tokens of
+    /// -ln of the probability (paper Eq. 22) of the chosen link; 0 for a pair without words
+    /// on both sides.
     fn score(&self, i: isize) -> PyResult<Option<f64>> {
-        let line = self.line(self.index(i)?);
-        Ok(line.windows(5).rposition(|w| w == b" ||| ").and_then(|k| {
-            std::str::from_utf8(&line[k + 5..])
-                .ok()?
-                .trim()
-                .parse()
-                .ok()
-        }))
+        let i = self.index(i)?;
+        Ok(self.scores.as_ref().map(|s| s[i]))
+    }
+
+    /// Write the scores, one number per line (as many lines as alignments).
+    fn write_scores(&self, py: Python<'_>, path: PathBuf) -> PyResult<()> {
+        let scores = self.scores.as_ref().ok_or_else(|| {
+            PyValueError::new_err("these alignments have no scores: run with scores=True")
+        })?;
+        let mut text = Vec::new();
+        format_scores(scores, &mut text);
+        py.detach(|| write_file(&path, &text))
     }
 
     /// All alignments as a list of lists of `(source, target)` pairs.
@@ -462,6 +475,8 @@ fn write_file(path: &Path, bytes: &[u8]) -> PyResult<()> {
 struct TrainData {
     fwd: Option<Vec<u8>>,
     inv: Option<Vec<u8>>,
+    fwd_scores: Option<Vec<f64>>,
+    inv_scores: Option<Vec<f64>>,
     /// Progress events of each direction (`fwd`, `inv`), formatted on demand.
     logs: [Vec<Progress>; 2],
     /// Number of lines of the input (alignment texts have one line per input line).
@@ -537,6 +552,16 @@ impl Inner {
         })
     }
 
+    /// The scores of the training alignments of one direction (none when symmetrised).
+    fn training_scores(&self, sel: &Sel) -> PyResult<Option<Vec<f64>>> {
+        let td = self.train_data()?;
+        Ok(match sel {
+            Sel::Dir(Direction::Forward) => td.fwd_scores.clone(),
+            Sel::Dir(Direction::Inverse) => td.inv_scores.clone(),
+            Sel::Sym(_) => None,
+        })
+    }
+
     /// The Pharaoh text of the training alignments for a selection.
     fn training_text(&self, sel: &Sel) -> PyResult<Vec<u8>> {
         let td = self.train_data()?;
@@ -561,14 +586,14 @@ impl Inner {
 type OptionsTuple = (u8, usize, u64, f64, f64, f64, f64, TextTuple);
 
 /// The sampling arguments of `align_many`: `(seed, samplers, length, iterations, exact,
-/// accumulate, accumulate_limit in MB)`.
+/// accumulate (None: Eq. 22 within the limit), accumulate_limit in MB)`.
 type SamplingTuple = (
     Option<u64>,
     Option<usize>,
     f64,
     (Option<usize>, Option<usize>, Option<usize>),
     bool,
-    bool,
+    Option<bool>,
     u64,
 );
 
@@ -747,7 +772,7 @@ impl PyModel {
         let sel = inner.select(symmetrize, direction)?;
         inner.train_data()?;
         let text = py.detach(|| inner.training_text(&sel))?;
-        Ok(PyAlignments::from_text(text))
+        Ok(PyAlignments::from_parts(text, inner.training_scores(&sel)?))
     }
 
     /// Write the training alignments to `path` in Pharaoh format.
@@ -794,9 +819,9 @@ impl PyModel {
             return Err(PyValueError::new_err("fast decoding has no scores"));
         }
         let (seed, samplers, length, (i1, i2, i3), exact, accumulate, limit_mb) = sampling;
-        if fast && (exact || accumulate) {
+        if fast && (!exact || accumulate.is_some()) {
             return Err(PyValueError::new_err(
-                "fast decoding does not sample: exact and accumulate do not apply",
+                "fast decoding does not sample: exact=False and accumulate do not apply",
             ));
         }
         let directions = match sel {
@@ -819,27 +844,35 @@ impl PyModel {
         let tgt = tgt.map(|t| text_arg(t, "tgt")).transpose()?;
         let slot = Mutex::new(None);
         let reporter = Reporter::new(progress.as_ref(), &slot);
-        let (text, warnings) =
-            run_interruptible(py, &slot, || -> PyResult<(Vec<u8>, Vec<String>)> {
+        let (text, scores, warnings) =
+            run_interruptible(py, &slot, || -> PyResult<AlignedText> {
                 with_threads(threads, || {
                     let bitext = load_bitext(src, tgt, &inner.model.options.text)?;
-                    let warnings = corpus_warnings(&bitext);
+                    let mut warnings = corpus_warnings(&bitext);
                     let out = if fast {
                         align_fast_with(&inner.fast, &inner.model, &bitext, Some(directions))
                     } else {
                         core_align(&inner.model, &bitext, &cfg, &|p| reporter.report(p))
                     }
                     .map_err(PyValueError::new_err)?;
-                    let text = match sel {
-                        Sel::Sym(m) => symmetrize_pharaoh(
-                            out.fwd.as_ref().expect("fwd"),
-                            out.inv.as_ref().expect("inv"),
-                            m,
-                        )
-                        .map_err(PyValueError::new_err)?,
-                        Sel::Dir(_) => out.fwd.or(out.inv).expect("one direction"),
-                    };
-                    Ok((text, warnings))
+                    warnings.extend(out.warnings.iter().cloned());
+                    Ok(match sel {
+                        Sel::Sym(m) => (
+                            symmetrize_pharaoh(
+                                out.fwd.as_ref().expect("fwd"),
+                                out.inv.as_ref().expect("inv"),
+                                m,
+                            )
+                            .map_err(PyValueError::new_err)?,
+                            None,
+                            warnings,
+                        ),
+                        Sel::Dir(_) => (
+                            out.fwd.or(out.inv).expect("one direction"),
+                            out.fwd_scores.or(out.inv_scores),
+                            warnings,
+                        ),
+                    })
                 })
             })??;
         for w in warnings {
@@ -847,9 +880,12 @@ impl PyModel {
             let msg = std::ffi::CString::new(w).expect("no NUL in a warning");
             PyErr::warn(py, &py.get_type::<PyRuntimeWarning>(), &msg, 3)?;
         }
-        Ok(PyAlignments::from_text(text))
+        Ok(PyAlignments::from_parts(text, scores))
     }
 }
+
+/// Text, scores and warnings of one `align_many` call.
+type AlignedText = (Vec<u8>, Option<Vec<f64>>, Vec<String>);
 
 // ---------------------------------------------------------------------------------------------
 // Training
@@ -862,7 +898,7 @@ fn read_priors(path: &Path) -> PyResult<PriorSet> {
 #[allow(clippy::too_many_arguments)]
 #[pyfunction]
 #[pyo3(signature = (src, tgt, threads, directions, seed, model, samplers, length, iterations,
-                    hyper, priors, text, scores, score_model, exact, accumulate,
+                    hyper, priors, text, scores, exact, accumulate,
                     accumulate_limit, segment="auto", progress=None))]
 fn train(
     py: Python<'_>,
@@ -879,9 +915,8 @@ fn train(
     priors: Option<PathBuf>,
     text: TextTuple,
     scores: bool,
-    score_model: Option<u8>,
     exact: bool,
-    accumulate: bool,
+    accumulate: Option<bool>,
     accumulate_limit: u64,
     segment: &str,
     progress: Option<Py<PyAny>>,
@@ -904,7 +939,6 @@ fn train(
         iters: [iterations.0, iterations.1, iterations.2],
         scores,
         exact,
-        score_model,
         priors: None,
         keep_model: true,
         accumulate,
@@ -925,9 +959,10 @@ fn train(
                     cfg.priors = Some(Arc::new(read_priors(p)?));
                 }
                 let bitext = load_parsed(src, tgt)?.build_segmented(&opts, segment);
-                let warnings = corpus_warnings(&bitext);
-                let trained = core_train(&bitext, &cfg, &|p| reporter.report(p))
+                let mut warnings = corpus_warnings(&bitext);
+                let mut trained = core_train(&bitext, &cfg, &|p| reporter.report(p))
                     .map_err(PyValueError::new_err)?;
+                warnings.append(&mut trained.warnings);
                 Ok((trained, bitext.len(), bitext.skipped().to_vec(), warnings))
             })
         },
@@ -936,12 +971,17 @@ fn train(
     let Trained {
         fwd,
         inv,
+        fwd_scores,
+        inv_scores,
         iterations,
         model,
+        warnings: _,
     } = trained;
     let data = TrainData {
         fwd,
         inv,
+        fwd_scores,
+        inv_scores,
         logs: reporter.into_logs(),
         n_lines,
         skipped,

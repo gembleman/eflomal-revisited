@@ -360,7 +360,8 @@ class Model:
 
         The result behaves like a read-only list: ``len()``, indexing, slicing and iteration
         give lists of ``(source, target)`` links (0-based positions); ``.pharaoh(i)`` gives the
-        text of line ``i``, ``.score(i)`` its score (with ``scores=True``). Lines without
+        text of line ``i``, ``.score(i)`` its score and ``.write_scores(path)`` writes the scores
+        (with ``scores=True``; one direction only). Lines without
         alignment (an empty side, or skipped by ``max_len``) give empty lists. Links of one
         direction come in target order, symmetrised links sorted.
 
@@ -386,8 +387,8 @@ class Model:
         direction: str | None = None,
     ) -> None:
         """Write the training alignments to ``path``: one line of ``i-j`` links per input line
-        (source-target orientation), the format ``atools`` reads and writes. If the model was
-        trained with ``scores=True``, the lines of a single direction end with ``||| score``.
+        (source-target orientation), the format ``atools`` reads and writes; never a score
+        (:meth:`Alignments.write_scores` writes those).
 
         Args:
             path: Output file.
@@ -451,8 +452,8 @@ class Model:
         ibm1_iters: int | None = None,
         hmm_iters: int | None = None,
         fert_iters: int | None = None,
-        exact: bool = False,
-        accumulate: bool = False,
+        exact: bool = True,
+        accumulate: bool | None = None,
         accumulate_limit: int = 4096,
         callback: Callable[[Progress], None] | None = None,
     ) -> Alignments:
@@ -471,11 +472,12 @@ class Model:
                 ``source ||| target`` lines.
             symmetrize, direction: As for :meth:`alignments`.
             threads: Worker threads, 0 for all cores. The output never depends on it.
-            scores: Append ``||| score`` to every line of the written text; needs
-                ``direction``. The links you read from the result are the same.
+            scores: Keep the score of every line (:meth:`Alignments.score`,
+                :meth:`Alignments.write_scores`); needs ``direction``.
             fast: Decode deterministically without sampling: per sentence the exact posterior
                 of the Model-2 HMM with the model's counts as parameters (``align --fast``).
-                Much faster; no seed.
+                Much faster; no seed; ``exact`` and ``accumulate`` do not apply (``exact=False``
+                or an ``accumulate`` value is an error).
             seed, samplers: Override the model's.
             length, ibm1_iters, hmm_iters, fert_iters, exact, accumulate, accumulate_limit:
                 As for :func:`train`.
@@ -501,7 +503,7 @@ class Model:
             _length(length),
             _iterations(ibm1_iters, hmm_iters, fert_iters),
             bool(exact),
-            bool(accumulate),
+            None if accumulate is None else bool(accumulate),
             _accumulate_limit(accumulate_limit),
         )
         return self._inner.align_many(
@@ -546,9 +548,8 @@ def train(
     segment: str = "auto",
     max_len: int = DEFAULT_MAX_LEN,
     scores: bool = False,
-    score_model: int | None = None,
-    exact: bool = False,
-    accumulate: bool = False,
+    exact: bool = True,
+    accumulate: bool | None = None,
     accumulate_limit: int = 4096,
     callback: Callable[[Progress], None] | None = None,
 ) -> Model:
@@ -593,16 +594,22 @@ def train(
             :meth:`Model.align_many` reads new text the same way.
         max_len: Pairs with more tokens than this on either side are not aligned (empty line;
             listed in :attr:`Model.skipped`). eflomal skips pairs of 1024 tokens or more.
-        scores: Append ``||| score`` (negative mean log probability per target token) to the
-            lines of each direction's alignments.
-        score_model: Model used for the scores (eflomal ``-M``; default ``model``).
-        exact: Sample every chain with the exact sequential sampler (slower). The default
-            samples each chain in parallel blocks, with a different but equally deterministic
-            result.
-        accumulate: Decode from the conditionals of every sweep of the last model plus the
-            final pass instead of the final pass alone. Often a little better, but needs
-            ``Σ J·(I+1)`` floats per sampler and direction.
-        accumulate_limit: Refuse ``accumulate`` above this many MB.
+        scores: Keep the score of every line of each direction's alignments
+            (:meth:`Alignments.score`, :meth:`Alignments.write_scores`): the mean over the
+            target tokens of -ln P(chosen link), the probability being the average over the
+            samplers and sweeps of the conditionals (paper Eq. 22), so never negative; 0 for a
+            pair without words on both sides. Scores are not part of the Pharaoh text.
+        exact: Sample every chain with the exact sequential Gibbs sampler of the paper (§2.3,
+            the default). ``False`` samples each chain in parallel blocks, which is faster on
+            many cores but an approximation (each block reads the counts of the round start),
+            with a different but equally deterministic result.
+        accumulate: Decode from the average over the samplers and over every sweep of the last
+            model of the normalised conditionals (paper Eq. 22). ``None`` (default) does so
+            while it fits ``accumulate_limit`` and otherwise averages only each sampler's last
+            sweep, with a :class:`RuntimeWarning`; ``True`` raises :class:`ValueError` instead
+            of falling back; ``False`` uses the last sweep only. The conditionals need
+            ``4 · Σ J·(I+1)`` bytes per sampler and direction.
+        accumulate_limit: The most MB the conditionals may need.
         callback: Called with a :class:`Progress` after every iteration of every sampler (from
             a worker thread; samplers and directions run concurrently). An exception raised by
             it stops training and propagates. Progress is also logged to the ``eflomalr``
@@ -630,7 +637,6 @@ def train(
     _check_int("seed", seed, 0, (1 << 64) - 1)
     _check_int("model", model, 1, 3)
     _check_int("samplers", samplers, 1, 255)
-    _check_int("score_model", score_model, 1, 3, none=True)
     hyper = (
         _opt_float("lex_alpha", lex_alpha),
         _opt_float("jump_alpha", jump_alpha),
@@ -654,9 +660,8 @@ def train(
         _path_arg(priors, "priors"),
         text,
         bool(scores),
-        score_model,
         bool(exact),
-        bool(accumulate),
+        None if accumulate is None else bool(accumulate),
         _accumulate_limit(accumulate_limit),
         _segment(segment),
         _progress_hook(callback),

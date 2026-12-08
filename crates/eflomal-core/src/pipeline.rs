@@ -3,8 +3,8 @@
 //! a model plus Pharaoh alignments.
 //!
 //! [`train`] runs every chain (direction × sampler) as one task of the current rayon pool, with
-//! the block-parallel sampler ([`crate::sampler`]) or, with `exact`, the sequential oracle
-//! ([`crate::oracle`]); then the decode pass of each direction. With priors (a
+//! the exact sequential sampler ([`crate::oracle`]) or, without `exact`, the block-parallel
+//! one ([`crate::sampler`], an approximation); then the decode pass of each direction. With priors (a
 //! priors file or a saved model) their counts are added to the hyperparameters;
 //! [`align`] is training on new text with a saved model as priors, [`align_fast`] the
 //! deterministic decode of a saved model's HMM.
@@ -16,12 +16,11 @@ use std::time::Duration;
 use rayon::prelude::*;
 
 use crate::bitext::{Bitext, TextOptions};
-use crate::decode::{decode_parts, join_parts};
-use crate::io::{strip_scores, Direction, Model, ModelOptions};
+use crate::decode::{decode_parts, join_parts, Decoded};
+use crate::io::{Direction, Model, ModelOptions};
 use crate::model::{schedule, Hyper, Params};
-use crate::oracle::{chain_of, fert_counts, jump_counts, Chain, ChainConfig};
+use crate::oracle::{last_model, Chain, ChainConfig};
 use crate::priors::{link_counts_except, DirPriors, DirTable, PriorSet};
-use crate::rng::{Rng, Stream};
 use crate::sampler::Layout;
 use crate::symmetrize::{symmetrize_text, Method};
 
@@ -59,20 +58,21 @@ pub struct TrainConfig {
     pub length: f64,
     /// Explicit iteration counts of Model 1, 2, 3 (each overrides its own stage).
     pub iters: [Option<usize>; 3],
-    /// Append ` ||| score` to the directional lines.
+    /// Keep the score of every pair ([`Trained::fwd_scores`], [`Trained::inv_scores`]).
     pub scores: bool,
-    /// Run each chain with the exact sequential sampler instead of the block-parallel one.
+    /// Run each chain with the exact sequential sampler (paper §2.3, the default) instead of
+    /// the block-parallel one (an approximation that reads the counts of the round start).
     pub exact: bool,
-    /// Model whose conditional gives the scores (default: `model`).
-    pub score_model: Option<u8>,
     /// Prior counts added to the hyperparameters (a priors file or a saved model).
     pub priors: Option<Arc<PriorSet>>,
     /// Build the [`Model`] of the run (for saving).
     pub keep_model: bool,
-    /// Decode from the conditionals of every sweep of the last model plus the final pass
-    /// instead of the final pass alone.
-    pub accumulate: bool,
-    /// Refuse `accumulate` if its buffers would need more bytes than this.
+    /// Eq. 22: decode from the average of the conditionals of every sweep of the last model.
+    /// `None` does so while the buffers fit `accumulate_limit` and otherwise decodes from the
+    /// conditional of each sampler's last sweep only (a warning in [`Trained::warnings`]);
+    /// `Some(true)` refuses to run above the limit; `Some(false)` never accumulates.
+    pub accumulate: Option<bool>,
+    /// Bytes the `accumulate` buffers may need.
     pub accumulate_limit: u64,
 }
 
@@ -117,11 +117,10 @@ impl Default for TrainConfig {
             length: 1.0,
             iters: [None; 3],
             scores: false,
-            exact: false,
-            score_model: None,
+            exact: true,
             priors: None,
             keep_model: false,
-            accumulate: false,
+            accumulate: None,
             accumulate_limit: ACCUMULATE_LIMIT,
         }
     }
@@ -138,11 +137,6 @@ impl TrainConfig {
                 self.samplers
             ));
         }
-        if let Some(m) = self.score_model {
-            if !(1..=3).contains(&m) {
-                return Err(format!("score model must be 1, 2 or 3, got {m}"));
-            }
-        }
         // 0 is eflomal's minimum schedule (2 iterations of the last model, `-l 0`)
         if !(self.length.is_finite() && self.length >= 0.0) {
             return Err(format!("length must be a number >= 0, got {}", self.length));
@@ -156,8 +150,14 @@ impl TrainConfig {
 pub struct Trained {
     pub fwd: Option<Vec<u8>>,
     pub inv: Option<Vec<u8>>,
+    /// With [`TrainConfig::scores`]: per pair −mean over the target tokens of ln of the
+    /// probability (Eq. 22) of the chosen link; 0 for a pair without words on both sides.
+    pub fwd_scores: Option<Vec<f64>>,
+    pub inv_scores: Option<Vec<f64>>,
     /// Iterations of Model 1, 2, 3 that ran.
     pub iterations: [usize; 3],
+    /// Notes for the front ends (the accumulation fell back to the last sweep).
+    pub warnings: Vec<String>,
     /// The model of the run, with [`TrainConfig::keep_model`].
     pub model: Option<Model>,
 }
@@ -167,6 +167,13 @@ impl Trained {
         match d {
             Direction::Forward => self.fwd.as_deref(),
             Direction::Inverse => self.inv.as_deref(),
+        }
+    }
+
+    pub fn scores(&self, d: Direction) -> Option<&[f64]> {
+        match d {
+            Direction::Forward => self.fwd_scores.as_deref(),
+            Direction::Inverse => self.inv_scores.as_deref(),
         }
     }
 }
@@ -211,16 +218,25 @@ pub fn train(
     progress: &(dyn Fn(&Progress) + Sync),
 ) -> Result<Trained, String> {
     cfg.validate()?;
-    if cfg.accumulate {
-        let need = accumulate_bytes(bitext, cfg);
-        if need > cfg.accumulate_limit {
-            return Err(format!(
-                "--accumulate needs {:.0} MB for this corpus, more than the limit of {:.0} MB \
-                 (raise it with --accumulate-limit)",
-                need as f64 / 1e6,
-                cfg.accumulate_limit as f64 / 1e6
-            ));
-        }
+    let mut warnings = Vec::new();
+    let need = accumulate_bytes(bitext, cfg);
+    let over = need > cfg.accumulate_limit;
+    if over && cfg.accumulate == Some(true) {
+        return Err(format!(
+            "--accumulate needs {:.0} MB for this corpus, more than the limit of {:.0} MB \
+             (raise it with --accumulate-limit)",
+            need as f64 / 1e6,
+            cfg.accumulate_limit as f64 / 1e6
+        ));
+    }
+    if over && cfg.accumulate.is_none() {
+        warnings.push(format!(
+            "averaging the conditionals of every sweep (paper Eq. 22) needs {:.0} MB for this \
+             corpus, more than the limit of {:.0} MB: each sampler's last sweep alone decides \
+             the links (raise the limit with --accumulate-limit)",
+            need as f64 / 1e6,
+            cfg.accumulate_limit as f64 / 1e6
+        ));
     }
     // nothing to align: no sweeps (and so no progress events) - the schedule of an empty
     // corpus would be 1,250/1,250/5,000 sweeps of nothing; the output (empty lines), the
@@ -230,6 +246,7 @@ pub fn train(
     } else {
         schedule(cfg.model, bitext.len(), cfg.length, cfg.iters)
     };
+    let accumulate = cfg.accumulate != Some(false) && !over && last_model(&iters) > 0;
     let dirs = cfg.directions.list();
     // the priors of each direction in this corpus's ids
     let tables: Vec<Option<DirTable>> = dirs
@@ -263,7 +280,7 @@ pub fn train(
         iters,
         sampler: s,
         priors: dir_priors[n].clone(),
-        accumulate: cfg.accumulate,
+        accumulate,
     };
     let mut chains: Vec<Chain> = if cfg.exact {
         jobs.par_iter()
@@ -279,33 +296,6 @@ pub fn train(
     };
     crate::timing::stop(crate::timing::Phase::Chains, t_chains);
     let link_model = chains.first().map_or(1, |c| c.model);
-    let score_model = cfg.score_model.unwrap_or(cfg.model);
-    if cfg.scores && score_model != link_model {
-        // give every chain the counts the score model needs
-        let total = iters.iter().sum::<usize>() as u32;
-        let fert_rng = Rng::new(cfg.seed, Stream::Fertility);
-        chains
-            .par_iter_mut()
-            .zip(&jobs)
-            .for_each(|(ch, &(n, d, s))| {
-                let v = bitext.view(d);
-                if score_model >= 2 && ch.model < 2 {
-                    ch.jump = jump_counts(&v, &ch.align);
-                }
-                if score_model >= 3 && ch.ratio.is_empty() {
-                    let p =
-                        Params::with_priors(&cfg.hyper, v.tgt.n_types() - 1, dir_priors[n].clone());
-                    ch.ratio = crate::sampler::fertility_ratios(
-                        &fert_counts(&v, &ch.align),
-                        v.src.n_types(),
-                        &p,
-                        &fert_rng,
-                        chain_of(&v, s),
-                        total + 1,
-                    );
-                }
-            });
-    }
     release_free_memory();
     let t_decode = crate::timing::start();
     // each direction owns its chains and frees them as soon as it is decoded, before its
@@ -315,7 +305,7 @@ pub fn train(
         let rest = chains.split_off(cfg.samplers.min(chains.len()));
         per_dir.push(std::mem::replace(&mut chains, rest));
     }
-    let texts: Vec<Vec<u8>> = dirs
+    let texts: Vec<Decoded> = dirs
         .par_iter()
         .zip(per_dir)
         .enumerate()
@@ -323,7 +313,7 @@ pub fn train(
             let v = bitext.view(d);
             let p = Params::with_priors(&cfg.hyper, v.tgt.n_types() - 1, dir_priors[n].clone())
                 .for_corpus(v.tgt.n_tokens(), v.len());
-            let parts = decode_parts(&v, &ch, &p, link_model, score_model, cfg.scores);
+            let parts = decode_parts(&v, &ch, &p, link_model);
             drop(ch);
             join_parts(parts)
         })
@@ -331,6 +321,7 @@ pub fn train(
     crate::timing::stop(crate::timing::Phase::Decode, t_decode);
     let mut out = Trained {
         iterations: iters,
+        warnings,
         ..Trained::default()
     };
     let t_model = crate::timing::start();
@@ -341,9 +332,8 @@ pub fn train(
             .zip(&tables)
             .map(|((&d, text), prior)| {
                 // pairs skipped for length are not observations
-                let own =
-                    link_counts_except(&bitext.view(d), &strip_scores(text), bitext.skipped())
-                        .expect("decoded links fit the corpus");
+                let own = link_counts_except(&bitext.view(d), &text.text, bitext.skipped())
+                    .expect("decoded links fit the corpus");
                 match prior {
                     Some(p) => own.plus(p),
                     None => own,
@@ -377,16 +367,17 @@ pub fn train(
         crate::timing::stop(crate::timing::Phase::Model, t_model);
     }
     for (d, t) in dirs.into_iter().zip(texts) {
+        let scores = cfg.scores.then_some(t.scores);
         match d {
-            Direction::Forward => out.fwd = Some(t),
-            Direction::Inverse => out.inv = Some(t),
+            Direction::Forward => (out.fwd, out.fwd_scores) = (Some(t.text), scores),
+            Direction::Inverse => (out.inv, out.inv_scores) = (Some(t.text), scores),
         }
     }
     Ok(out)
 }
 
 /// What [`align`] may change relative to the saved model's options.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct AlignConfig {
     /// Directions to align (default: the model's).
     pub directions: Option<Directions>,
@@ -396,8 +387,24 @@ pub struct AlignConfig {
     pub iters: [Option<usize>; 3],
     pub scores: bool,
     pub exact: bool,
-    pub accumulate: bool,
+    pub accumulate: Option<bool>,
     pub accumulate_limit: Option<u64>,
+}
+
+impl Default for AlignConfig {
+    fn default() -> Self {
+        AlignConfig {
+            directions: None,
+            seed: None,
+            samplers: None,
+            length: None,
+            iters: [None; 3],
+            scores: false,
+            exact: true,
+            accumulate: None,
+            accumulate_limit: None,
+        }
+    }
 }
 
 /// The training configuration that aligns new text with `model`: the model's options
@@ -422,7 +429,6 @@ pub fn align_config(model: &Model, a: &AlignConfig) -> Result<TrainConfig, Strin
         iters: a.iters,
         scores: a.scores,
         exact: a.exact,
-        score_model: None,
         priors: Some(Arc::new(model.prior_set())),
         keep_model: false,
         accumulate: a.accumulate,
@@ -471,11 +477,8 @@ pub fn align_fast_with(
     let dirs = directions.list();
     let texts: Vec<Vec<u8>> = dirs
         .iter()
-        .map(|&d| {
-            fast.decode(model, bitext, d)
-                .expect("the model has the direction")
-        })
-        .collect();
+        .map(|&d| fast.decode(model, bitext, d))
+        .collect::<Result<_, _>>()?;
     let mut out = Trained::default();
     for (d, t) in dirs.into_iter().zip(texts) {
         match d {
@@ -519,12 +522,19 @@ impl fmt::Display for Progress {
     }
 }
 
-/// Symmetrise two directional Pharaoh texts, ignoring ` ||| score` suffixes.
+/// Symmetrise two directional Pharaoh texts.
 pub fn symmetrize_pharaoh(fwd: &[u8], inv: &[u8], method: Method) -> Result<Vec<u8>, String> {
-    let (f, i) = (crate::io::strip_scores(fwd), crate::io::strip_scores(inv));
-    let mut out = Vec::with_capacity(f.len());
-    symmetrize_text(&f, Some(&i), method, &mut out).map_err(|e| e.to_string())?;
+    let mut out = Vec::with_capacity(fwd.len());
+    symmetrize_text(fwd, Some(inv), method, &mut out).map_err(|e| e.to_string())?;
     Ok(out)
+}
+
+/// The scores of a direction as text: one number per line, as many lines as pairs.
+pub fn format_scores(scores: &[f64], out: &mut Vec<u8>) {
+    use std::io::Write;
+    for s in scores {
+        let _ = writeln!(out, "{s}");
+    }
 }
 
 /// Return free heap memory to the operating system (glibc keeps freed memory of every thread's
@@ -568,9 +578,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn symmetrize_ignores_scores() {
+    fn symmetrize_two_texts() {
         let out = symmetrize_pharaoh(
-            b"0-0 1-1 ||| -1.5\n0-0\n",
+            b"0-0 1-1\n0-0\n",
             b"0-0\n0-0 0-1\n",
             Method::Intersect,
         )
@@ -616,6 +626,8 @@ mod tests {
                 let o = run(t);
                 assert_eq!(o.fwd, one.fwd, "fwd at {t} threads, exact {exact}");
                 assert_eq!(o.inv, one.inv, "inv at {t} threads, exact {exact}");
+                assert_eq!(o.fwd_scores, one.fwd_scores, "fwd scores, {t} threads");
+                assert_eq!(o.inv_scores, one.inv_scores, "inv scores, {t} threads");
             }
         }
         let one = with_threads(1, || {
@@ -669,7 +681,6 @@ mod tests {
     #[test]
     fn neutral_priors_change_nothing() {
         let b = synthetic(600);
-        let plain = with_threads(2, || train(&b, &small_cfg(), &|_| {}).unwrap());
         // records of words the corpus does not have, and zero counts
         let ps = PriorSet::parse(
             b"LEX\tnope\tt1\t5\nLEX\ts1\tnope\t5\nLEX\ts1\tt1\t0\n\
@@ -683,21 +694,17 @@ mod tests {
                 ..small_cfg()
             };
             let with = with_threads(2, || train(&b, &cfg, &|_| {}).unwrap());
-            let base = if exact {
-                with_threads(2, || {
-                    train(
-                        &b,
-                        &TrainConfig {
-                            exact,
-                            ..small_cfg()
-                        },
-                        &|_| {},
-                    )
-                    .unwrap()
-                })
-            } else {
-                plain.clone()
-            };
+            let base = with_threads(2, || {
+                train(
+                    &b,
+                    &TrainConfig {
+                        exact,
+                        ..small_cfg()
+                    },
+                    &|_| {},
+                )
+                .unwrap()
+            });
             assert_eq!(with.fwd, base.fwd, "exact {exact}");
             assert_eq!(with.inv, base.inv, "exact {exact}");
         }
@@ -736,7 +743,12 @@ mod tests {
         for src in [&b"a b\na b\n"[..], b"b a\nb a\n"] {
             let b = Bitext::from_pair_bytes(src, b"x\ny\n", &Default::default()).unwrap();
             for model in [2u8, 3] {
-                for (exact, accumulate) in [(false, false), (true, false), (false, true)] {
+                for (exact, accumulate) in [
+                    (false, Some(false)),
+                    (true, Some(false)),
+                    (false, Some(true)),
+                    (true, Some(true)),
+                ] {
                     let cfg = TrainConfig {
                         directions: Directions::Forward,
                         model,
@@ -750,19 +762,19 @@ mod tests {
                     };
                     let out = with_threads(1, || train(&b, &cfg, &|_| {}).unwrap());
                     let text = String::from_utf8(out.fwd.unwrap()).unwrap();
-                    let ctx = format!("model {model} exact {exact} acc {accumulate}: {text}");
+                    let scores = out.fwd_scores.unwrap();
+                    let ctx = format!("model {model} exact {exact} acc {accumulate:?}: {text}");
                     assert_eq!(text.lines().count(), 2, "{ctx}");
-                    for line in text.lines() {
-                        let (links, score) = line.split_once(" ||| ").expect("a score");
-                        let score: f64 = score.parse().unwrap();
-                        assert!(score.is_finite() && score > 0.0, "{ctx}");
+                    assert_eq!(scores.len(), 2, "{ctx}");
+                    for (line, score) in text.lines().zip(scores) {
+                        assert!(score.is_finite() && score >= 0.0, "{ctx}: {score}");
                         assert!(
-                            links.split(' ').all(|l| l.is_empty() || l.len() == 3),
+                            line.split(' ').all(|l| l.is_empty() || l.len() == 3),
                             "{ctx}"
                         );
                     }
                     // the source words outweigh NULL (whose row has a 1e25 prior on y alone)
-                    assert!(!text.lines().next().unwrap().starts_with(" |||"), "{ctx}");
+                    assert!(!text.lines().next().unwrap().is_empty(), "{ctx}");
                 }
             }
         }
@@ -979,10 +991,10 @@ mod tests {
         let trained = with_threads(3, || train(&b, &cfg, &|_| {}).unwrap());
         let model = trained.model.clone().unwrap();
         // the model's tables are the link counts of the training output
-        let fwd_links = strip_scores(trained.fwd.as_ref().unwrap());
+        let fwd_links = trained.fwd.as_ref().unwrap();
         assert_eq!(
             model.fwd.as_ref().unwrap(),
-            &crate::priors::link_counts(&b.view(Direction::Forward), &fwd_links).unwrap()
+            &crate::priors::link_counts(&b.view(Direction::Forward), fwd_links).unwrap()
         );
         let mut bytes = Vec::new();
         model.write(&mut bytes).unwrap();
@@ -1054,19 +1066,26 @@ mod tests {
     fn accumulate_decodes_and_respects_its_limit() {
         let b = synthetic(700);
         let cfg = TrainConfig {
-            accumulate: true,
+            accumulate: Some(true),
             ..small_cfg()
         };
         let one = with_threads(1, || train(&b, &cfg, &|_| {}).unwrap());
         let many = with_threads(4, || train(&b, &cfg, &|_| {}).unwrap());
         assert_eq!(one.fwd, many.fwd);
         assert_eq!(one.inv, many.inv);
+        assert_eq!(one.fwd_scores, many.fwd_scores);
+        assert!(one.warnings.is_empty());
+        // the default accumulates too
+        let default = train(&b, &small_cfg(), &|_| {}).unwrap();
+        assert_eq!(default.fwd, one.fwd);
+        assert_eq!(default.inv_scores, one.inv_scores);
         // on this easy corpus both decodes agree; on an ambiguous one they do not always
-        let plain = train(&b, &small_cfg(), &|_| {}).unwrap();
-        assert_eq!(
-            strip_scores(one.fwd.as_ref().unwrap()),
-            strip_scores(plain.fwd.as_ref().unwrap())
-        );
+        let last = TrainConfig {
+            accumulate: Some(false),
+            ..small_cfg()
+        };
+        let plain = train(&b, &last, &|_| {}).unwrap();
+        assert_eq!(one.fwd, plain.fwd);
         let amb = Bitext::from_pair_bytes(
             b"a b c\nb a\nc a b\n",
             b"x y z\ny x\nz y x\n",
@@ -1076,19 +1095,20 @@ mod tests {
         let differs = (1..=20).any(|seed| {
             let c = TrainConfig {
                 seed,
+                accumulate: Some(false),
                 ..small_cfg()
             };
             let p = train(&amb, &c, &|_| {}).unwrap();
             let a = train(
                 &amb,
                 &TrainConfig {
-                    accumulate: true,
+                    accumulate: Some(true),
                     ..c
                 },
                 &|_| {},
             )
             .unwrap();
-            strip_scores(p.fwd.as_ref().unwrap()) != strip_scores(a.fwd.as_ref().unwrap())
+            p.fwd != a.fwd
         });
         assert!(differs);
         let need = accumulate_bytes(&b, &cfg);
@@ -1100,6 +1120,20 @@ mod tests {
         assert!(train(&b, &tight, &|_| {})
             .unwrap_err()
             .contains("--accumulate"));
+        // the default above the limit warns and decodes from the last sweep
+        let over = train(
+            &b,
+            &TrainConfig {
+                accumulate: None,
+                accumulate_limit: need - 1,
+                ..cfg.clone()
+            },
+            &|_| {},
+        )
+        .unwrap();
+        assert_eq!(over.warnings.len(), 1, "{:?}", over.warnings);
+        assert_eq!(over.fwd, plain.fwd);
+        assert_eq!(over.fwd_scores, plain.fwd_scores);
         let exact = TrainConfig {
             accumulate_limit: need,
             ..cfg
@@ -1108,34 +1142,39 @@ mod tests {
     }
 
     #[test]
-    fn score_model_changes_only_scores() {
+    fn scores_are_nonnegative_and_not_in_the_text() {
         let b = synthetic(300);
-        let links = |t: &Option<Vec<u8>>| strip_scores(t.as_ref().unwrap());
         for model in 1..=3u8 {
-            let base = TrainConfig {
-                model,
-                ..small_cfg()
-            };
-            let a = train(&b, &base, &|_| {}).unwrap();
-            for sm in 1..=3u8 {
+            for accumulate in [Some(true), Some(false)] {
                 let cfg = TrainConfig {
-                    score_model: Some(sm),
-                    ..base.clone()
+                    model,
+                    accumulate,
+                    ..small_cfg()
                 };
                 let o = train(&b, &cfg, &|_| {}).unwrap();
-                assert_eq!(
-                    links(&o.fwd),
-                    links(&a.fwd),
-                    "model {model} score model {sm}"
-                );
-                assert_eq!(links(&o.inv), links(&a.inv));
-                assert_eq!(
-                    o.fwd == a.fwd,
-                    sm == model,
-                    "model {model} score model {sm}"
-                );
+                for (text, scores) in [(&o.fwd, &o.fwd_scores), (&o.inv, &o.inv_scores)] {
+                    let text = text.as_ref().unwrap();
+                    let scores = scores.as_ref().unwrap();
+                    assert!(!text.windows(3).any(|w| w == b"|||"));
+                    assert_eq!(scores.len(), text.iter().filter(|&&c| c == b'\n').count());
+                    assert!(scores.iter().all(|s| s.is_finite() && s.is_sign_positive()));
+                }
+                let off = TrainConfig {
+                    scores: false,
+                    ..cfg
+                };
+                let o2 = train(&b, &off, &|_| {}).unwrap();
+                assert!(o2.fwd_scores.is_none() && o2.inv_scores.is_none());
+                assert_eq!(o2.fwd, o.fwd);
             }
         }
+    }
+
+    #[test]
+    fn defaults_are_the_exact_sampler_and_eq_22() {
+        let c = TrainConfig::default();
+        assert!(c.exact && c.accumulate.is_none());
+        assert!(AlignConfig::default().exact && AlignConfig::default().accumulate.is_none());
     }
 
     #[test]

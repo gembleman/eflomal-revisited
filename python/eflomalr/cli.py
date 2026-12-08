@@ -136,36 +136,44 @@ def _add_sampling_args(p: argparse.ArgumentParser) -> None:
         help="Model 3 (fertility) iterations (eflomal -3)",
     )
     g.add_argument(
-        "--exact",
+        "--block-sampler",
         action="store_true",
-        help="use the exact sequential sampler for every chain (slower)",
+        help="sample each chain in parallel blocks (faster on many cores) instead of the exact "
+        "sequential sampler of the paper (the default); an approximation",
     )
     g.add_argument(
         "--accumulate",
         action="store_true",
-        help="decode from the conditionals of every sweep of the last model plus the final pass",
+        help="require decoding from the average of the conditionals of every sweep of the last "
+        "model (paper Eq. 22, the default while it fits --accumulate-limit); fail instead of "
+        "falling back to each sampler's last sweep",
+    )
+    g.add_argument(
+        "--no-accumulate",
+        action="store_true",
+        help="decode from each sampler's last sweep alone (no extra memory)",
     )
     g.add_argument(
         "--accumulate-limit",
         type=int,
-        default=None,
+        default=4096,
         metavar="MB",
-        help="memory limit of --accumulate in MB (default 4096)",
+        help="memory the accumulated conditionals may need, in MB (default 4096)",
     )
 
 
 def _sampling_kwargs(args: argparse.Namespace) -> dict:
-    if args.accumulate_limit is not None and not args.accumulate:
-        raise ValueError("--accumulate-limit needs --accumulate")
+    if args.accumulate and args.no_accumulate:
+        raise ValueError("--accumulate and --no-accumulate exclude each other")
     return {
         "samplers": args.samplers,
         "length": args.length,
         "ibm1_iters": args.ibm1_iters,
         "hmm_iters": args.hmm_iters,
         "fert_iters": args.fert_iters,
-        "exact": args.exact,
-        "accumulate": args.accumulate,
-        "accumulate_limit": 4096 if args.accumulate_limit is None else args.accumulate_limit,
+        "exact": not args.block_sampler,
+        "accumulate": True if args.accumulate else (False if args.no_accumulate else None),
+        "accumulate_limit": args.accumulate_limit,
     }
 
 
@@ -237,10 +245,10 @@ def build_parser() -> argparse.ArgumentParser:
     t.add_argument(
         "--scores",
         action="store_true",
-        help="append ` ||| score` (negative mean log probability per target token) to the "
-        "directional lines",
+        help="write PREFIX.<dir>.scores (needs --output): per line the mean over the target "
+        "tokens of -ln P(chosen link) under the averaged conditionals (paper Eq. 22), one "
+        "number per line, 0 for a pair without words on both sides",
     )
-    t.add_argument("-M", "--score-model", type=int, metavar="N", help="model used for the scores")
     t.add_argument("--save", help="save the trained model here (for `eflomalr align`)")
     t.add_argument(
         "--log",
@@ -273,7 +281,12 @@ def build_parser() -> argparse.ArgumentParser:
         default="fwd",
         help="direction written without --symmetrize (default %(default)s)",
     )
-    a.add_argument("--scores", action="store_true", help="append ` ||| score` to each line")
+    a.add_argument(
+        "--scores",
+        action="store_true",
+        help="write OUTPUT.scores (needs --output, one direction; not with --fast): the score "
+        "of each line as in `train --scores`",
+    )
     _add_threads(a)
     _add_sampling_args(a)
     a.add_argument(
@@ -394,6 +407,8 @@ def _cmd_train(args: argparse.Namespace) -> None:
         raise ValueError("without --output choose one direction with --directions fwd|inv")
     if args.log and args.output is None:
         raise ValueError("--log needs --output PREFIX")
+    if args.scores and args.output is None:
+        raise ValueError("--scores needs --output (the scores go to PREFIX.<dir>.scores)")
     t0 = time.perf_counter()
     with _input_path(args.input, args.tgt) as src:
         model = eflomalr.train(
@@ -410,7 +425,6 @@ def _cmd_train(args: argparse.Namespace) -> None:
             priors=args.priors,
             max_len=args.max_len,
             scores=args.scores,
-            score_model=args.score_model,
             segment=args.segment,
             **{**_sampling_kwargs(args), "samplers": 3 if args.samplers is None else args.samplers},
             **_text_kwargs(args),
@@ -434,6 +448,8 @@ def _cmd_train(args: argparse.Namespace) -> None:
             _write_bytes(None, model.alignments(direction=d).to_bytes())
             continue
         model.write_alignments(f"{prefix}.{d}.pharaoh", direction=d)
+        if args.scores:
+            model.alignments(direction=d).write_scores(f"{prefix}.{d}.scores")
         if args.log:
             _write_bytes(f"{prefix}.{d}.log", model._inner.training_log(d))
     for m in args.symmetrize:
@@ -447,8 +463,15 @@ def _cmd_align(args: argparse.Namespace) -> None:
     files = args.files
     if len(files) not in (2, 3):
         raise ValueError("usage: eflomalr align MODEL SRC [TGT]")
-    if args.fast and (args.scores or args.exact or args.accumulate):
-        raise ValueError("--fast cannot be combined with --scores, --exact or --accumulate")
+    if args.fast and (
+        args.scores or args.block_sampler or args.accumulate or args.no_accumulate
+    ):
+        raise ValueError(
+            "--fast cannot be combined with --scores, --block-sampler, --accumulate or "
+            "--no-accumulate"
+        )
+    if args.scores and (args.symmetrize or args.output is None):
+        raise ValueError("--scores needs --output and one direction (no --symmetrize)")
     model = eflomalr.Model.load(files[0])
     if args.symmetrize and len(model.directions) < 2:
         raise ValueError("--symmetrize needs a model of both directions")
@@ -461,15 +484,15 @@ def _cmd_align(args: argparse.Namespace) -> None:
             symmetrize=args.symmetrize,
             direction=None if args.symmetrize else args.direction,
             threads=args.threads,
-            # as the native binary: scores belong to one direction and are dropped by
-            # symmetrisation
-            scores=args.scores and not args.symmetrize,
+            scores=args.scores,
             fast=args.fast,
             seed=args.seed,
             **_sampling_kwargs(args),
         )
     logger.info("aligned, %.1f s", time.perf_counter() - t0)
     _write_bytes(args.output, result.to_bytes())
+    if args.scores:
+        result.write_scores(f"{args.output}.scores")
 
 
 def _cmd_symmetrize(args: argparse.Namespace) -> None:
