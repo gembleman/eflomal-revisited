@@ -239,6 +239,7 @@ struct Scratch {
     g: Vec<f64>,
     /// Prefix sums for the clamped-jump tails.
     pre: Vec<f64>,
+    suf: Vec<f64>,
     /// Posterior per (j, i), i = I for NULL, each row normalised.
     post: Vec<f64>,
     best: Vec<usize>,
@@ -294,6 +295,8 @@ fn sentence<'s, E: Emission>(src: &[u32], tgt: &[u32], p: &E, s: &'s mut Scratch
     let reach = MAX_JUMP as usize;
     s.pre.clear();
     s.pre.resize(i_len + 2, 0.0);
+    s.suf.clear();
+    s.suf.resize(i_len + 2, 0.0);
     for j in 0..j_len {
         crate::cancel::check(); // bounded polling in long sentences
         let th = &s.theta[j * w..(j + 1) * w];
@@ -301,6 +304,9 @@ fn sentence<'s, E: Emission>(src: &[u32], tgt: &[u32], p: &E, s: &'s mut Scratch
         // pre[k] = Σ_{pi < k} g[pi]
         for (k, &g) in s.g.iter().enumerate() {
             s.pre[k + 1] = s.pre[k] + g;
+        }
+        for (k, &g) in s.g.iter().enumerate().rev() {
+            s.suf[k] = s.suf[k + 1] + g;
         }
         for i in 0..i_len {
             // window: pi − 1 = p with |i − p| < MAX_JUMP  ⇔  pi in [i + 2 − MAX_JUMP, i + MAX_JUMP]
@@ -316,7 +322,7 @@ fn sentence<'s, E: Emission>(src: &[u32], tgt: &[u32], p: &E, s: &'s mut Scratch
                 acc += s.pre[lo] * psi_hi; // m ≥ MAX_JUMP
             }
             if hi < i_len {
-                acc += (s.pre[i_len + 1] - s.pre[hi + 1]) * psi_lo; // m ≤ −MAX_JUMP
+                acc += s.suf[hi + 1] * psi_lo; // m ≤ −MAX_JUMP
             }
             row[i] = p_word * th[i] * acc;
         }
@@ -350,6 +356,10 @@ fn sentence<'s, E: Emission>(src: &[u32], tgt: &[u32], p: &E, s: &'s mut Scratch
         for i in 0..i_len {
             s.pre[i + 1] = s.pre[i] + th[i] * next[i + 1];
         }
+        s.suf[i_len] = 0.0;
+        for i in (0..i_len).rev() {
+            s.suf[i] = s.suf[i + 1] + th[i] * next[i + 1];
+        }
         for (pi, x) in row.iter_mut().enumerate() {
             let pp = pi as i32 - 1;
             // window: |i − pp| < MAX_JUMP  ⇔  i in [pi − MAX_JUMP, pi + MAX_JUMP − 2]
@@ -360,7 +370,7 @@ fn sentence<'s, E: Emission>(src: &[u32], tgt: &[u32], p: &E, s: &'s mut Scratch
                 acc += p_word * psi(i as i32 - pp) * th[i] * next[i + 1];
             }
             if hi + 1 < i_len {
-                acc += p_word * psi_hi * (s.pre[i_len] - s.pre[hi + 1]); // m ≥ MAX_JUMP
+                acc += p_word * psi_hi * s.suf[hi + 1]; // m ≥ MAX_JUMP
             }
             if lo > 0 {
                 acc += p_word * psi_lo * s.pre[lo]; // m ≤ −MAX_JUMP
@@ -632,6 +642,50 @@ mod tests {
                 );
             }
             assert_eq!(fast, plain, "I {i_len}");
+        }
+    }
+
+    #[test]
+    fn a_small_tail_after_a_large_mass_is_not_lost() {
+        use crate::priors::{DirPriors, DirTable};
+        use std::sync::Arc;
+        let t = DirTable {
+            lex: vec![
+                (NULL, 3, 1e25),
+                (1, 1, 1e5),
+                (2, 2, 0.002),
+                (3, 3, 1e20),
+                (4, 3, 1e13),
+            ],
+            jump: [(-64, 1e25)].into_iter().collect(),
+            fert: vec![],
+        };
+        let h = Hyper::default();
+        let pr = DirPriors::new(&t, &h, 5, 3);
+        let pr = pr.with_den(frequency_weighted_den(&t, h.lex_alpha, 5, 4));
+        let p = Params::with_priors(&h, 3, Some(Arc::new(pr)));
+        for n in [4usize, 63, 64, 65, 66, 67, 129] {
+            let mut src = vec![1u32, 2];
+            src.extend(std::iter::repeat(3u32).take(n - 3));
+            src.push(4);
+            let tgt = [1u32, 2];
+            let (mut a, mut b) = (Scratch::default(), Scratch::default());
+            let fast = sentence(&src, &tgt, &p, &mut a).to_vec();
+            let plain = naive_sentence(&src, &tgt, &p, &mut b).to_vec();
+            for (x, y) in a.post.iter().zip(&b.post) {
+                assert!(
+                    (x - y).abs() <= 1e-9 * y.max(1e-300) + 1e-15,
+                    "I {n}: {x} vs {y}"
+                );
+            }
+            assert_eq!(fast, plain, "I {n}");
+            if n == 65 {
+                let y = &a.post[n + 1..];
+                assert!(
+                    (y[0] - 0.874982).abs() < 1e-5 && (y[1] - 0.124997).abs() < 1e-5,
+                    "{y:?}"
+                );
+            }
         }
     }
 }

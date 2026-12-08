@@ -543,12 +543,18 @@ fn fill_weights_with<C: Counts, P: Prior, const GUARD: bool>(
         w[i_len] = p.p_null * lex_weight_with(c, p, pr, i_len, NULL, t.f);
         return;
     }
-    let jinv = 1.0 / (p.jump_den + c.jump_total() as f32);
+    let jden = p.jump_den + c.jump_total() as f32;
+    let jinv = 1.0 / jden;
+    let jinv2 = 1.0 / (jden + 1.0);
     let jp = |m: i32| c.jump_term(m, pr.jump_alpha(m)) * jinv;
+    let jp2 = |m1: i32, m2: i32| {
+        let same = f32::from(u8::from(JumpCounts::bucket(m1) == JumpCounts::bucket(m2)));
+        (c.jump_term(m2, pr.jump_alpha(m2)) + same) * jinv2
+    };
     for (i, &e) in t.src.iter().enumerate() {
         let ii = i as i32;
-        let mut x =
-            lex_weight_with(c, p, pr, i, e, t.f) * p.p_word * jp(ii - t.prev) * jp(t.next - ii);
+        let (m1, m2) = (ii - t.prev, t.next - ii);
+        let mut x = lex_weight_with(c, p, pr, i, e, t.f) * p.p_word * jp(m1) * jp2(m1, m2);
         if model >= 3 {
             let r = c.fert_ratio(t, i, e);
             // an underflowed product would be scaled up by a ratio > 1: mark it for the rescue
@@ -659,11 +665,18 @@ fn log_weights_with<C: Counts, P: Prior>(
         out.push(ln(p.p_null) + lex(i_len, NULL));
         return;
     }
-    let ljinv = -(f64::from(p.jump_den) + f64::from(c.jump_total())).ln();
+    let jden = f64::from(p.jump_den) + f64::from(c.jump_total());
+    let ljinv = -jden.ln();
+    let ljinv2 = -(jden + 1.0).ln();
     let jp = |m: i32| ln(c.jump_term(m, pr.jump_alpha(m))) + ljinv;
+    let jp2 = |m1: i32, m2: i32| {
+        let same = f64::from(u8::from(JumpCounts::bucket(m1) == JumpCounts::bucket(m2)));
+        (f64::from(c.jump_term(m2, pr.jump_alpha(m2))) + same).ln() + ljinv2
+    };
     for (i, &e) in t.src.iter().enumerate() {
         let ii = i as i32;
-        let mut x = lex(i, e) + ln(p.p_word) + jp(ii - t.prev) + jp(t.next - ii);
+        let (m1, m2) = (ii - t.prev, t.next - ii);
+        let mut x = lex(i, e) + ln(p.p_word) + jp(m1) + jp2(m1, m2);
         if model >= 3 {
             x += ln(c.fert_ratio(t, i, e));
         }
@@ -761,6 +774,11 @@ mod tests {
             let b = JumpCounts::bucket(m);
             (h.jump_alpha + eta(b) + f64::from(jump.buckets()[b])).ln() - b_den.ln()
         };
+        let jp2 = |m1: i32, m2: i32| {
+            let b = JumpCounts::bucket(m2);
+            let same = f64::from(u8::from(JumpCounts::bucket(m1) == b));
+            (h.jump_alpha + eta(b) + f64::from(jump.buckets()[b]) + same).ln() - (b_den + 1.0).ln()
+        };
         let i_len = t.src.len();
         let mut lw = Vec::new();
         for (i, &e) in t.src.iter().enumerate() {
@@ -768,7 +786,8 @@ mod tests {
             lw.push(if model <= 1 {
                 l(e) + (1.0 - h.null_prior).ln() - (i_len as f64).ln()
             } else {
-                let mut x = l(e) + (1.0 - h.null_prior).ln() + jp(ii - t.prev) + jp(t.next - ii);
+                let (m1, m2) = (ii - t.prev, t.next - ii);
+                let mut x = l(e) + (1.0 - h.null_prior).ln() + jp(m1) + jp2(m1, m2);
                 if model >= 3 {
                     x += ratio(i).ln();
                 }
@@ -978,6 +997,73 @@ mod tests {
     }
 
     #[test]
+    fn link_jumps_are_one_dirichlet_multinomial_draw() {
+        let h = Hyper::default();
+        let rising = |u: f64, n: u32| (0..n).fold(1.0, |acc, k| acc * (u + f64::from(k)));
+        let cases: [(&str, usize, i32, i32, &[i32]); 4] = [
+            ("1x1", 1, -1, 1, &[]),
+            ("different buckets", 3, -1, 3, &[1, 1, 2, -1]),
+            ("clamped to one edge bucket", 150, -100, 250, &[64, 64, 5]),
+            ("clamped to both edges", 150, -100, 250, &[-64, 3, 64]),
+        ];
+        for (name, i_len, prev, next, adds) in cases {
+            let mut lex = LexCounts::new(2, 2);
+            let mut jump = JumpCounts::default();
+            for &m in adds {
+                jump.inc(m);
+            }
+            let p = Params::new(&h, 1);
+            let c = Plain {
+                lex: &lex,
+                jump: &jump,
+            };
+            let src = vec![1u32; i_len];
+            let phi = vec![0u16; i_len];
+            let ratio = vec![1.0f32; 2 * FERT_CATS];
+            let t = Token {
+                src: &src,
+                f: 1,
+                prev,
+                next,
+                phi: &phi,
+                ratio: &ratio,
+            };
+            let u = |m: i32| {
+                let b = JumpCounts::bucket(m);
+                h.jump_alpha + f64::from(jump.buckets()[b])
+            };
+            let den = h.jump_alpha * JUMP_BUCKETS as f64 + f64::from(jump.total());
+            let draw = |m1: i32, m2: i32| {
+                if JumpCounts::bucket(m1) == JumpCounts::bucket(m2) {
+                    rising(u(m1), 2) / rising(den, 2)
+                } else {
+                    u(m1) * u(m2) / rising(den, 2)
+                }
+            };
+            let lexw = 1.0 / 1.0;
+            let mut want: Vec<f64> = (0..i_len)
+                .map(|i| lexw * (1.0 - h.null_prior) * draw(i as i32 - prev, next - i as i32))
+                .collect();
+            want.push(lexw * h.null_prior * u(next - prev) / den);
+            let z: f64 = want.iter().sum();
+            let mut w = vec![0.0f32; i_len + 1];
+            let mut r = vec![0.0f32; i_len + 1];
+            fill_weights(&c, &p, 2, &t, &mut w);
+            rescue_weights(&c, &p, 2, &t, &mut r);
+            let fast: f64 = w.iter().map(|&x| f64::from(x)).sum();
+            for k in 0..=i_len {
+                let exp = want[k] / z;
+                assert!((f64::from(w[k]) / fast - exp).abs() < 1e-5, "{name} fast [{k}]");
+                assert!((f64::from(r[k]) - exp).abs() < 1e-5, "{name} log [{k}]");
+            }
+            if name == "1x1" {
+                assert!((f64::from(w[0]) / fast - 0.0839161).abs() < 1e-6);
+            }
+            lex.inc(1, 1);
+        }
+    }
+
+    #[test]
     fn weights_by_hand() {
         let mut lex = LexCounts::new(3, 4);
         let mut jump = JumpCounts::default();
@@ -1020,9 +1106,10 @@ mod tests {
         fill_weights(&c, &p, 2, &t, &mut cum);
         cumulate(&mut cum);
         let jp = |d: f64| (0.5 + d) / (0.5 * 129.0 + 3.0);
+        let jp2 = |d: f64| (0.5 + d) / (0.5 * 129.0 + 4.0);
         let w = [
-            l(2.0, 2.0) * 0.8 * jp(2.0) * jp(0.0),
-            l(0.0, 1.0) * 0.8 * jp(0.0) * jp(2.0),
+            l(2.0, 2.0) * 0.8 * jp(2.0) * jp2(0.0),
+            l(0.0, 1.0) * 0.8 * jp(0.0) * jp2(2.0),
             0.2 * l(1.0, 1.0) * jp(0.0),
         ];
         let mut s = 0.0;

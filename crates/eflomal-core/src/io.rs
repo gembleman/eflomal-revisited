@@ -423,6 +423,10 @@ fn r_vocab<R: Read>(r: &mut Rd<R>) -> Result<Vocab, ModelError> {
         let len = r.u32()?;
         words.push(r.bytes(len as usize)?);
     }
+    let mut seen = std::collections::HashSet::with_capacity(words.len());
+    if !words.iter().skip(1).all(|w| seen.insert(w.as_slice())) {
+        return bad("the model file is corrupt (duplicate vocabulary word)");
+    }
     Ok(Vocab::from_words(words.iter().map(|w| w.as_slice())))
 }
 
@@ -943,6 +947,35 @@ mod tests {
             Model::read(&c[..], c.len() as u64),
             Err(ModelError::Format(_))
         ));
+    }
+
+    #[test]
+    fn duplicate_vocabulary_words_are_refused() {
+        let m = toy_model();
+        let read = |m: &Model| {
+            let mut bytes = Vec::new();
+            m.write(&mut bytes).unwrap();
+            Model::read(&bytes[..], bytes.len() as u64)
+        };
+        let with_target = |w: &[&str]| Model {
+            target: Vocab::from_words(w.iter().map(|x| x.as_bytes())),
+            ..m.clone()
+        };
+        assert!(matches!(
+            read(&with_target(&["<NULL>", "x", "y", "x"])),
+            Err(ModelError::Format(_))
+        ));
+        assert!(matches!(
+            read(&with_target(&["<NULL>", "x", "y", "y"])),
+            Err(ModelError::Format(_))
+        ));
+        assert!(read(&with_target(&["<NULL>", "x", "<NULL>", "z"])).is_ok());
+        assert!(read(&with_target(&["x", "x", "y", "z"])).is_ok());
+        let dup_source = Model {
+            source: Vocab::from_words(["<NULL>", "a", "a"].iter().map(|x| x.as_bytes())),
+            ..m.clone()
+        };
+        assert!(matches!(read(&dup_source), Err(ModelError::Format(_))));
     }
 
     fn dir_listing(d: &Path) -> Vec<String> {
