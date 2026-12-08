@@ -165,10 +165,11 @@ struct SamplingArgs {
     block_sampler: bool,
     /// Require decoding from the average of the conditionals of every sweep of the last model
     /// (paper Eq. 22, which is the default while it fits --accumulate-limit); fail instead of
-    /// falling back to each sampler's last sweep when it does not fit.
+    /// falling back to each sampler's final-state conditional when it does not fit.
     #[arg(long)]
     accumulate: bool,
-    /// Decode from each sampler's last sweep alone (Eq. 22 with t0 = T; no extra memory).
+    /// Decode from each sampler's final-state conditional alone (the chain's end state, not
+    /// Eq. 22; no extra memory).
     #[arg(long, conflicts_with = "accumulate")]
     no_accumulate: bool,
     /// Memory the accumulated conditionals may need, in MiB (Σ J·(I+1) floats per sampler and
@@ -407,16 +408,21 @@ fn identity(p: &Path) -> PathBuf {
     }
 }
 
+/// Whether two paths name one file: the same file on disk when both exist (hard links, links
+/// and case included), else the same canonical directory and name.
+fn same_path(a: &Path, b: &Path) -> bool {
+    same_file::is_same_file(a, b).unwrap_or(false) || identity(a) == identity(b)
+}
+
 /// Refuse an output path that is another output or one of the inputs (`-` is standard input).
 fn refuse_overlap(inputs: &[&Path], outputs: &[(&str, PathBuf)]) -> R<()> {
-    let ins: Vec<(&Path, PathBuf)> = inputs
+    let ins: Vec<&Path> = inputs
         .iter()
-        .filter(|p| **p != Path::new("-"))
-        .map(|&p| (p, identity(p)))
+        .copied()
+        .filter(|p| *p != Path::new("-"))
         .collect();
     for (k, (what, p)) in outputs.iter().enumerate() {
-        let id = identity(p);
-        if let Some((i, _)) = ins.iter().find(|(_, x)| *x == id) {
+        if let Some(i) = ins.iter().find(|i| same_path(i, p)) {
             return Err(format!(
                 "the {what} {} is also the input {}",
                 p.display(),
@@ -424,7 +430,7 @@ fn refuse_overlap(inputs: &[&Path], outputs: &[(&str, PathBuf)]) -> R<()> {
             )
             .into());
         }
-        if let Some((other, q)) = outputs[..k].iter().find(|(_, q)| identity(q) == id) {
+        if let Some((other, q)) = outputs[..k].iter().find(|(_, q)| same_path(q, p)) {
             return Err(format!(
                 "the {what} {} is also the {other} {}",
                 p.display(),
@@ -864,4 +870,45 @@ fn cmd_estimate(a: EstimateArgs) -> R<()> {
     })??;
     let text = if a.json { est.json() } else { est.text() };
     write_out(&a.output, text.as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlap_compares_files_and_every_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("in.txt");
+        std::fs::write(&input, b"a\n").unwrap();
+        let link = dir.path().join("link.txt");
+        std::fs::hard_link(&input, &link).unwrap();
+        let err = |outs: &[(&str, PathBuf)]| {
+            refuse_overlap(&[input.as_path()], outs)
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(err(&[("output", link.clone())]).contains("also the input"));
+        let fresh = dir.path().join("fresh");
+        let scores = dir.path().join("fresh.scores");
+        let msg = err(&[
+            ("output", fresh.clone()),
+            (
+                "saved model",
+                dir.path()
+                    .join("..")
+                    .join(dir.path().file_name().unwrap())
+                    .join("fresh"),
+            ),
+        ]);
+        assert!(msg.contains("also the output"), "{msg}");
+        let msg = err(&[
+            ("output", fresh.clone()),
+            ("scores output", scores.clone()),
+            ("saved model", scores),
+        ]);
+        assert!(msg.contains("also the scores output"), "{msg}");
+        let ok = refuse_overlap(&[input.as_path()], &[("output", fresh)]);
+        assert!(ok.is_ok());
+    }
 }

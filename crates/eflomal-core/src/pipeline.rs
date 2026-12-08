@@ -9,6 +9,7 @@
 //! [`align`] is training on new text with a saved model as priors, [`align_fast`] the
 //! deterministic decode of a saved model's HMM.
 
+use std::borrow::Borrow;
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,7 +21,7 @@ use crate::decode::{decode_parts, join_parts, Decoded};
 use crate::io::{Direction, Model, ModelOptions};
 use crate::model::{schedule, Hyper, Params, MAX_LENGTH};
 use crate::oracle::{last_model, Chain, ChainConfig};
-use crate::priors::{link_counts_except, DirPriors, DirTable, PriorSet};
+use crate::priors::{training_link_counts, DirPriors, DirTable, PriorSet};
 use crate::sampler::Layout;
 use crate::symmetrize::{symmetrize_text, Method};
 
@@ -69,7 +70,7 @@ pub struct TrainConfig {
     pub keep_model: bool,
     /// Eq. 22: decode from the average of the conditionals of every sweep of the last model.
     /// `None` does so while the buffers fit `accumulate_limit` and otherwise decodes from the
-    /// conditional of each sampler's last sweep only (a warning in [`Trained::warnings`]);
+    /// final-state conditional of each sampler (a warning in [`Trained::warnings`]);
     /// `Some(true)` refuses to run above the limit; `Some(false)` never accumulates.
     pub accumulate: Option<bool>,
     /// Bytes the `accumulate` buffers may need.
@@ -153,8 +154,45 @@ impl TrainConfig {
                 self.length
             ));
         }
+        let explicit: Vec<usize> = self.iters[..usize::from(self.model)]
+            .iter()
+            .flatten()
+            .copied()
+            .collect();
+        check_sweeps(&explicit)?;
         self.hyper.validate()
     }
+}
+
+/// The RNG addresses a sweep by a `u32` index: an error if `iters` together exceed it.
+fn check_sweeps(iters: &[usize]) -> Result<(), String> {
+    iters
+        .iter()
+        .try_fold(0u64, |s, &n| s.checked_add(n as u64))
+        .filter(|&s| s <= u64::from(u32::MAX))
+        .map(|_| ())
+        .ok_or_else(|| {
+            format!(
+                "the iteration counts must add up to at most {} sweeps, got {iters:?}",
+                u32::MAX
+            )
+        })
+}
+
+/// The count tables are `u32` (lexical, jump bucket and fertility counts): an error if a corpus
+/// could overflow them. A lexical or fertility count is at most the number of tokens of a side,
+/// a jump bucket at most the jumps of the chain, which is at most the target tokens plus one
+/// per pair.
+fn check_counts_fit(src_tokens: usize, tgt_tokens: usize, pairs: usize) -> Result<(), String> {
+    let max = u64::from(u32::MAX);
+    let (s, t, k) = (src_tokens as u64, tgt_tokens as u64, pairs as u64);
+    if s > max || t.saturating_add(k) > max {
+        return Err(format!(
+            "the corpus ({src_tokens} source tokens, {tgt_tokens} target tokens, {pairs} pairs) \
+             is too large for the 32-bit counts of the sampler (at most {max} per side)"
+        ));
+    }
+    Ok(())
 }
 
 /// Result of [`train`]: the Pharaoh text of each trained direction.
@@ -168,7 +206,7 @@ pub struct Trained {
     pub inv_scores: Option<Vec<f64>>,
     /// Iterations of Model 1, 2, 3 that ran.
     pub iterations: [usize; 3],
-    /// Notes for the front ends (the accumulation fell back to the last sweep).
+    /// Notes for the front ends (the accumulation fell back to the final-state conditional).
     pub warnings: Vec<String>,
     /// The model of the run, with [`TrainConfig::keep_model`].
     pub model: Option<Model>,
@@ -244,8 +282,8 @@ pub fn train(
     if over && cfg.accumulate.is_none() {
         warnings.push(format!(
             "averaging the conditionals of every sweep (paper Eq. 22) needs {:.0} MiB for this \
-             corpus, more than the limit of {:.0} MiB: each sampler's last sweep alone decides \
-             the links (raise the limit with --accumulate-limit)",
+             corpus, more than the limit of {:.0} MiB: the final-state conditional of each sampler \
+             decides the links (raise the limit with --accumulate-limit)",
             need as f64 / MIB,
             cfg.accumulate_limit as f64 / MIB
         ));
@@ -258,6 +296,12 @@ pub fn train(
     } else {
         schedule(cfg.model, bitext.len(), cfg.length, cfg.iters)
     };
+    check_sweeps(&iters)?;
+    check_counts_fit(
+        bitext.source.n_tokens(),
+        bitext.target.n_tokens(),
+        bitext.len(),
+    )?;
     let accumulate = cfg.accumulate != Some(false) && !over && last_model(&iters) > 0;
     let dirs = cfg.directions.list();
     // the priors of each direction in this corpus's ids
@@ -349,8 +393,7 @@ pub fn train(
             .zip(&texts)
             .zip(&tables)
             .map(|((&d, text), prior)| {
-                // pairs skipped for length are not observations
-                let own = link_counts_except(&bitext.view(d), &text.text, bitext.skipped())
+                let own = training_link_counts(&bitext.view(d), &text.text)
                     .expect("decoded links fit the corpus");
                 match prior {
                     Some(p) => own.plus(p),
@@ -473,17 +516,16 @@ pub fn align_fast(
     bitext: &Bitext,
     directions: Option<Directions>,
 ) -> Result<Trained, String> {
-    align_fast_with(&crate::hmm::FastModel::default(), model, bitext, directions)
+    align_fast_with(&crate::hmm::FastModel::new(model), bitext, directions)
 }
 
-/// [`align_fast`] with a [`crate::hmm::FastModel`] that indexes `model` once for many calls
-/// (it must only ever be used with this model).
-pub fn align_fast_with(
-    fast: &crate::hmm::FastModel,
-    model: &Model,
+/// [`align_fast`] with a [`crate::hmm::FastModel`] that indexes its model once for many calls.
+pub fn align_fast_with<M: Borrow<Model>>(
+    fast: &crate::hmm::FastModel<M>,
     bitext: &Bitext,
     directions: Option<Directions>,
 ) -> Result<Trained, String> {
+    let model = fast.model();
     let have = model.directions().ok_or("the model has no direction")?;
     let directions = directions.unwrap_or(have);
     if have != Directions::Both && directions != have {
@@ -495,7 +537,7 @@ pub fn align_fast_with(
     let dirs = directions.list();
     let texts: Vec<Vec<u8>> = dirs
         .iter()
-        .map(|&d| fast.decode(model, bitext, d))
+        .map(|&d| fast.decode(bitext, d))
         .collect::<Result<_, _>>()?;
     let mut out = Trained::default();
     for (d, t) in dirs.into_iter().zip(texts) {
@@ -601,6 +643,41 @@ pub fn try_with_threads<T: Send>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sweep_and_count_limits_are_checked() {
+        let big = u32::MAX as usize;
+        let cfg = |iters| TrainConfig {
+            iters,
+            ..TrainConfig::default()
+        };
+        assert!(cfg([Some(big), None, None]).validate().is_ok());
+        let e = cfg([Some(big), Some(1), None]).validate().unwrap_err();
+        assert!(e.contains("add up"), "{e}");
+        assert!(cfg([Some(usize::MAX), Some(usize::MAX), Some(2)])
+            .validate()
+            .is_err());
+        // an override of a stage above the model is not used
+        let low = TrainConfig {
+            model: 1,
+            iters: [Some(big), Some(big), Some(big)],
+            ..TrainConfig::default()
+        };
+        assert!(low.validate().is_ok());
+        let b = synthetic(20);
+        let auto_over = TrainConfig {
+            iters: [Some(big), None, None],
+            ..TrainConfig::default()
+        };
+        assert!(train(&b, &auto_over, &|_| {})
+            .unwrap_err()
+            .contains("add up"));
+        assert!(check_counts_fit(u32::MAX as usize, u32::MAX as usize - 1, 1).is_ok());
+        assert!(check_counts_fit(1, u32::MAX as usize, 1)
+            .unwrap_err()
+            .contains("too large"));
+        assert!(check_counts_fit(u32::MAX as usize + 1, 1, 1).is_err());
+    }
 
     #[test]
     fn symmetrize_two_texts() {
@@ -1014,8 +1091,8 @@ mod tests {
                 word_table(&m0, d),
                 "{d:?}"
             );
-            // two links a-x, each one jump +1 in and +1 out; the empty pair adds one +1 jump
-            assert_eq!(jump, [(1, 5.0)], "{d:?}");
+            // two links a-x, each one jump +1 in and +1 out; the empty pair adds nothing
+            assert_eq!(jump, [(1, 4.0)], "{d:?}");
             assert_eq!(lex.len(), 1, "{d:?}");
         }
     }
@@ -1033,7 +1110,7 @@ mod tests {
         let fwd_links = trained.fwd.as_ref().unwrap();
         assert_eq!(
             model.fwd.as_ref().unwrap(),
-            &crate::priors::link_counts(&b.view(Direction::Forward), fwd_links).unwrap()
+            &crate::priors::training_link_counts(&b.view(Direction::Forward), fwd_links).unwrap()
         );
         let mut bytes = Vec::new();
         model.write(&mut bytes).unwrap();
@@ -1159,7 +1236,7 @@ mod tests {
         assert!(train(&b, &tight, &|_| {})
             .unwrap_err()
             .contains("--accumulate"));
-        // the default above the limit warns and decodes from the last sweep
+        // the default above the limit warns and decodes from the final-state conditional
         let over = train(
             &b,
             &TrainConfig {

@@ -10,7 +10,7 @@
 //! Random numbers: [`Stream::Align`] at counter `(chain, t, sentence)` for the sweep t (t = 0 is
 //! the initialisation; sweeps are numbered 1, 2, … across models), one `u32` per target token
 //! of a sentence with a non-empty source side; [`Stream::Fertility`] at `(chain, t, word type)`
-//! for the fertility table used in sweep t (t = total + 1 for the decode pass).
+//! for the fertility table used in sweep t.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -298,6 +298,9 @@ fn sweep(
         s.w.resize(i_len + 1, 0.0);
         let mut prev = -1i32;
         for j in 0..a.len() {
+            if j % cancel::TOKENS_PER_CHECK == cancel::TOKENS_PER_CHECK - 1 {
+                cancel::check();
+            }
             let f = tgt[j];
             let old = a[j];
             let next = if model >= 2 {
@@ -383,7 +386,7 @@ pub fn null_fraction(view: &View<'_>, ch: &Chain) -> f64 {
 }
 
 /// Run one chain through the whole schedule and prepare it for the decode pass: the state is
-/// the last sample, and for Model 3 `ratio` holds the table drawn for iteration total + 1.
+/// the last sample, and for Model 3 `ratio` holds the table of the last sweep.
 pub fn run_chain(
     view: &View<'_>,
     cfg: &ChainConfig,
@@ -442,10 +445,6 @@ pub fn run_chain(
             });
         }
     }
-    if ch.model >= 3 {
-        let fc = fert_counts(view, &ch.align);
-        ch.ratio = fertility_ratios(&fc, view.src.n_types(), &p, &fert_rng, chain, t + 1);
-    }
     ch
 }
 
@@ -493,6 +492,20 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn final_ratio_is_the_table_of_the_last_sweep() {
+        let b = toy();
+        let v = b.view(Direction::Forward);
+        let before = run_chain(&v, &cfg([1, 1, 2]), &|_| {});
+        let last = run_chain(&v, &cfg([1, 1, 3]), &|_| {});
+        let c = cfg([1, 1, 3]);
+        let p = c.params(&v);
+        let fert_rng = Rng::new(c.seed, Stream::Fertility);
+        let fc = fert_counts(&v, &before.align);
+        let want = fertility_ratios(&fc, v.src.n_types(), &p, &fert_rng, chain_of(&v, 0), 5);
+        assert_eq!(last.ratio, want);
     }
 
     #[test]

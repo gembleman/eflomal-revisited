@@ -605,9 +605,10 @@ def train(
             with a different but equally deterministic result.
         accumulate: Decode from the average over the samplers and over every sweep of the last
             model of the normalised conditionals (paper Eq. 22). ``None`` (default) does so
-            while it fits ``accumulate_limit`` and otherwise averages only each sampler's last
-            sweep, with a :class:`RuntimeWarning`; ``True`` raises :class:`ValueError` instead
-            of falling back; ``False`` uses the last sweep only. The conditionals need
+            while it fits ``accumulate_limit`` and otherwise averages only each sampler's
+            final-state conditional (the chain's end state, not Eq. 22), with a
+            :class:`RuntimeWarning`; ``True`` raises :class:`ValueError` instead of falling
+            back; ``False`` uses the final-state conditional only. The conditionals need
             ``4 · Σ J·(I+1)`` bytes per sampler and direction.
         accumulate_limit: The most MB the conditionals may need.
         callback: Called with a :class:`Progress` after every iteration of every sampler (from

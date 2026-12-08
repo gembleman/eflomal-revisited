@@ -1,8 +1,9 @@
 //! The final decode pass (Eq. 22 of the paper): for every target token, the average over the
 //! samplers of its normalised conditional P(a_j = i | a^(-j)): the chains' accumulated
 //! conditionals of every sweep of the last model ([`Chain::acc`]) or, without them, each
-//! chain's conditional at its final state (Eq. 22 with t0 = T, computed without changing the
-//! state). The link is the argmax over the source positions and ε (ties to the lowest
+//! chain's conditional at its final state (the final-state conditional: the end state of the
+//! chain scored with the fertility table of its last sweep, computed without changing the
+//! state; not Eq. 22). The link is the argmax over the source positions and ε (ties to the lowest
 //! position, ε counting as position I; an ε argmax gives no link); the sentence's score is the
 //! mean over its target tokens of −ln of the chosen link's probability.
 //!

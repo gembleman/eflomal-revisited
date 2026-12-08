@@ -529,19 +529,18 @@ fn parse_links(line: &[u8]) -> Option<Vec<(u32, u32)>> {
 /// eflomal-makepriors, which this reproduces).
 /// `text` is Pharaoh in the corpus's source-target order (a ` ||| score` suffix is ignored).
 pub fn link_counts(view: &View<'_>, text: &[u8]) -> Result<DirTable, String> {
-    link_counts_except(view, text, &[])
+    count_links(view, text, false)
 }
 
-/// [`link_counts`] without the lines `skip` (sorted 0-based line indices, e.g.
-/// [`crate::bitext::Bitext::skipped`]): they contribute nothing, not even the end jump of an
-/// empty pair. Training uses this for its saved model, so a pair skipped for length (whose
-/// sides are emptied) is not counted as an observation; a genuinely empty input pair still is,
-/// as in eflomal-makepriors. A skipped line must have no links.
-pub fn link_counts_except(
-    view: &View<'_>,
-    text: &[u8],
-    skip: &[usize],
-) -> Result<DirTable, String> {
+/// The prior counts of a saved model: the observations the sampler counts in training. A pair
+/// with an empty side (an empty input pair, or one skipped for length, whose sides are emptied)
+/// contributes nothing, not even an end jump, and the fertility histogram has every source
+/// token of the other pairs, fertility 0 included. A pair with an empty side must have no links.
+pub fn training_link_counts(view: &View<'_>, text: &[u8]) -> Result<DirTable, String> {
+    count_links(view, text, true)
+}
+
+fn count_links(view: &View<'_>, text: &[u8], training: bool) -> Result<DirTable, String> {
     let lines: Vec<&[u8]> = {
         let mut v: Vec<&[u8]> = text.split(|&b| b == b'\n').collect();
         if v.last().is_some_and(|l| l.is_empty()) {
@@ -561,7 +560,6 @@ pub fn link_counts_except(
     let mut fert: FxHashMap<(u32, u32), f64> = FxHashMap::default();
     let mut links: Vec<(u32, u32)> = Vec::new();
     let mut phi: Vec<u32> = Vec::new();
-    let mut skip = skip.iter().copied().peekable();
     for (k, line) in lines.iter().enumerate() {
         let (src, tgt) = view.pair(k);
         let body = match line.windows(5).position(|w| w == b" ||| ") {
@@ -570,12 +568,6 @@ pub fn link_counts_except(
         };
         let parsed = parse_links(body)
             .ok_or_else(|| format!("alignment line {}: not Pharaoh links", k + 1))?;
-        if skip.next_if_eq(&k).is_some() {
-            if !parsed.is_empty() {
-                return Err(format!("alignment line {}: links on a skipped pair", k + 1));
-            }
-            continue;
-        }
         links.clear();
         for l in parsed {
             // (view source position, view target position)
@@ -593,6 +585,9 @@ pub fn link_counts_except(
             }
             links.push((vt, vs));
         }
+        if training && (src.is_empty() || tgt.is_empty()) {
+            continue;
+        }
         phi.clear();
         phi.resize(src.len(), 0);
         for &(vt, vs) in &links {
@@ -601,7 +596,7 @@ pub fn link_counts_except(
             phi[vs as usize] += 1;
         }
         for (i, &n) in phi.iter().enumerate() {
-            if n > 0 {
+            if training || n > 0 {
                 *fert.entry((src[i], n)).or_insert(0.0) += 1.0;
             }
         }
@@ -1121,21 +1116,39 @@ x y
     }
 
     #[test]
-    fn skipped_lines_are_not_counted() {
+    fn training_counts_skip_pairs_with_an_empty_side() {
         let b = bitext("a\n\na\n", "x\n\nx\n");
         let v = b.view(Direction::Forward);
-        let jumps = |t: DirTable| t.jump.into_iter().collect::<Vec<_>>();
-        // the genuine empty pair (line 1) adds its end jump +1, as eflomal-makepriors does
-        assert_eq!(jumps(link_counts(&v, b"0-0\n\n0-0\n").unwrap()), [(1, 5.0)]);
-        // unless it is listed as skipped
-        let t = link_counts_except(&v, b"0-0\n\n0-0\n", &[1]).unwrap();
-        assert_eq!(jumps(t), [(1, 4.0)]);
-        let t = link_counts_except(&v, b"\n\n0-0\n", &[0, 1]).unwrap();
-        assert_eq!(t.lex, [(1, 1, 1.0)]);
-        assert_eq!(jumps(t), [(1, 2.0)]);
-        assert!(link_counts_except(&v, b"0-0\n\n0-0\n", &[2])
+        let jumps = |t: &DirTable| t.jump.iter().map(|(&m, &c)| (m, c)).collect::<Vec<_>>();
+        // eflomal-makepriors counts the end jump of the empty pair (line 1) as well
+        assert_eq!(
+            jumps(&link_counts(&v, b"0-0\n\n0-0\n").unwrap()),
+            [(1, 5.0)]
+        );
+        let t = training_link_counts(&v, b"0-0\n\n0-0\n").unwrap();
+        assert_eq!(jumps(&t), [(1, 4.0)]);
+        assert_eq!(t.lex, [(1, 1, 2.0)]);
+        assert!(training_link_counts(&v, b"0-0\n0-0\n0-0\n")
             .unwrap_err()
-            .contains("skipped"));
+            .contains("outside"));
+    }
+
+    #[test]
+    fn model_counts_match_what_training_observes() {
+        let b = bitext("a\nb c d e\n\n", "x\n\ny z\n");
+        let v = b.view(Direction::Forward);
+        let t = training_link_counts(&v, b"0-0\n\n\n").unwrap();
+        assert_eq!(
+            t.jump.iter().map(|(&m, &c)| (m, c)).collect::<Vec<_>>(),
+            [(1, 2.0)]
+        );
+        assert_eq!(t.fert, [(1, 1, 1.0)]);
+        let b = bitext("a b\n", "x\n");
+        let v = b.view(Direction::Forward);
+        let t = training_link_counts(&v, b"1-0\n").unwrap();
+        assert_eq!(t.fert, [(1, 0, 1.0), (2, 1, 1.0)]);
+        let t = link_counts(&v, b"1-0\n").unwrap();
+        assert_eq!(t.fert, [(2, 1, 1.0)]);
     }
 
     #[test]
