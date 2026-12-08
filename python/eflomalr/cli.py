@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import logging
 import os
 import shutil
@@ -278,8 +279,8 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument(
         "--direction",
         choices=["fwd", "inv"],
-        default="fwd",
-        help="direction written without --symmetrize (default %(default)s)",
+        help="direction written without --symmetrize (default: fwd, or the only direction the "
+        "model has)",
     )
     a.add_argument(
         "--scores",
@@ -372,10 +373,33 @@ def _write_bytes(path: str | None, data: bytes) -> None:
     if path:
         with open(path, "wb") as f:
             f.write(data)
-    else:
+        return
+    try:
         sys.stdout.flush()
         sys.stdout.buffer.write(data)
         sys.stdout.buffer.flush()
+    except OSError as e:
+        # Windows reports a write to a pipe or console that was closed as EINVAL
+        if e.errno == errno.EINVAL:
+            raise BrokenPipeError(e.errno, "standard output is closed") from e
+        raise
+
+
+def _identity(path: str) -> str:
+    return os.path.normcase(os.path.realpath(path))
+
+
+def _refuse_overlap(inputs: list[str], outputs: list[tuple[str, str]]) -> None:
+    """An output path must be neither an input (``-`` is standard input) nor another output."""
+    ins = {_identity(p): p for p in inputs if p != "-"}
+    seen: dict[str, tuple[str, str]] = {}
+    for what, path in outputs:
+        key = _identity(path)
+        if key in ins:
+            raise ValueError(f"the {what} {path} is also the input {ins[key]}")
+        if key in seen and seen[key] != (what, path):
+            raise ValueError(f"the {what} {path} is also the {seen[key][0]} {seen[key][1]}")
+        seen[key] = (what, path)
 
 
 def _read_bytes(path: str) -> bytes:
@@ -409,6 +433,19 @@ def _cmd_train(args: argparse.Namespace) -> None:
         raise ValueError("--log needs --output PREFIX")
     if args.scores and args.output is None:
         raise ValueError("--scores needs --output (the scores go to PREFIX.<dir>.scores)")
+    outputs = []
+    if args.output is not None:
+        for d in ("fwd", "inv") if both else (args.directions,):
+            outputs.append(("alignment output", f"{args.output}.{d}.pharaoh"))
+            if args.scores:
+                outputs.append(("scores output", f"{args.output}.{d}.scores"))
+            if args.log:
+                outputs.append(("log", f"{args.output}.{d}.log"))
+        for m in args.symmetrize:
+            outputs.append(("alignment output", f"{args.output}.{_method(m)}.pharaoh"))
+    if args.save:
+        outputs.append(("saved model", args.save))
+    _refuse_overlap([p for p in (args.input, args.tgt, args.priors) if p], outputs)
     t0 = time.perf_counter()
     with _input_path(args.input, args.tgt) as src:
         model = eflomalr.train(
@@ -476,13 +513,19 @@ def _cmd_align(args: argparse.Namespace) -> None:
     if args.symmetrize and len(model.directions) < 2:
         raise ValueError("--symmetrize needs a model of both directions")
     tgt = files[2] if len(files) == 3 else None
+    if args.output is not None:
+        outputs = [("output", args.output)]
+        if args.scores:
+            outputs.append(("scores output", f"{args.output}.scores"))
+        _refuse_overlap(files, outputs)
+    direction = args.direction or ("inv" if model.directions == ("inv",) else "fwd")
     t0 = time.perf_counter()
     with _input_path(files[1], tgt) as src:
         result = model.align_many(
             src,
             tgt,
             symmetrize=args.symmetrize,
-            direction=None if args.symmetrize else args.direction,
+            direction=None if args.symmetrize else direction,
             threads=args.threads,
             scores=args.scores,
             fast=args.fast,
@@ -546,6 +589,7 @@ def _cmd_estimate(args: argparse.Namespace) -> None:
             model=args.model,
             segment=args.segment,
             threads=args.threads,
+            max_len=args.max_len,
             **_text_kwargs(args),
         )
     out = est.to_json() if args.json else str(est)
@@ -595,7 +639,8 @@ def main(argv: list[str] | None = None) -> int:
         print("eflomalr: interrupted", file=sys.stderr)
         return 130
     except BrokenPipeError:
-        # Output closed early (`eflomalr align ... | head`): not an error worth a message.
+        # Output closed early (`eflomalr align ... | head`; on Windows also a write that fails
+        # with EINVAL): not an error worth a message.
         os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
         return 1
     except (ValueError, TypeError, OSError) as e:

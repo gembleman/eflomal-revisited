@@ -28,7 +28,7 @@ use memchr::memmem;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 
-use crate::corpus::{Corpus, CorpusError, LoadOptions, Vocab};
+use crate::corpus::{Corpus, CorpusError, LoadOptions, Vocab, CANCEL_POLL_LINES};
 use crate::io::Direction;
 use crate::segment::{choose, CorpusStats, Segment, Segmentation, SideStats};
 
@@ -272,6 +272,7 @@ fn side_stats(shared: &Vocab, tokens: &[u32], lowercase: bool) -> SideStats {
     // on the order), then merged per (lowercased) word
     let hist: Vec<AtomicU64> = (0..shared.len()).map(|_| AtomicU64::new(0)).collect();
     tokens.par_chunks(1 << 20).for_each(|c| {
+        crate::cancel::check();
         for &t in c {
             hist[t as usize].fetch_add(1, Ordering::Relaxed);
         }
@@ -635,6 +636,7 @@ fn build_side(
     let mut side_of_canon = vec![UNSET; n_canon];
     let mut words: Vec<&[u8]> = vec![NULL_WORD];
     let mut visit = |toks: &[u32]| {
+        crate::cancel::check();
         for &t in toks {
             let c = canon[t as usize] as usize;
             if side_of_canon[c] == UNSET {
@@ -644,10 +646,13 @@ fn build_side(
         }
     };
     if skipped.is_empty() {
-        visit(tokens);
+        tokens.chunks(1 << 20).for_each(&mut visit);
     } else {
         let mut next_skip = skipped.iter().peekable();
         for k in 0..offsets.len() - 1 {
+            if k % CANCEL_POLL_LINES == 0 {
+                crate::cancel::check();
+            }
             if next_skip.peek() == Some(&&k) {
                 next_skip.next();
                 continue;
@@ -667,6 +672,9 @@ fn build_side(
         o.push(0);
         let mut next_skip = skipped.iter().peekable();
         for k in 0..offsets.len() - 1 {
+            if k % CANCEL_POLL_LINES == 0 {
+                crate::cancel::check();
+            }
             if next_skip.peek() == Some(&&k) {
                 next_skip.next();
             } else {

@@ -7,6 +7,7 @@
 //! runs without the GIL on a helper thread, while the calling thread polls for Ctrl-C (see
 //! [`run_interruptible`]).
 
+use std::io::Write;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -17,12 +18,12 @@ use eflomal_core::bitext::{Bitext, Parsed, TextOptions, MAX_MAX_LEN, NO_MAX_LEN}
 use eflomal_core::cancel;
 use eflomal_core::corpus::CorpusError;
 use eflomal_core::hmm::FastModel;
-use eflomal_core::io::{Direction, Model, ModelError};
+use eflomal_core::io::{write_atomic, Direction, Model, ModelError};
 use eflomal_core::model::Hyper;
 use eflomal_core::pipeline::{
-    align as core_align, align_fast_with, corpus_warnings, format_scores, symmetrize_pharaoh,
-    train as core_train,
-    with_threads, AlignConfig, Directions, Progress, TrainConfig, Trained,
+    align as core_align, align_config, align_fast_with, corpus_warnings, format_scores,
+    mib_to_bytes, symmetrize_pharaoh, train as core_train, try_with_threads, AlignConfig,
+    Directions, Progress, TrainConfig, Trained,
 };
 use eflomal_core::priors::{make_priors as core_make_priors, PriorSet};
 use eflomal_core::segment::{
@@ -78,6 +79,10 @@ fn model_err(e: ModelError, path: Option<&Path>) -> PyErr {
 /// every eflomalr call active at that moment, and returns that error once the helper has
 /// unwound. A call cancelled by another call's interrupt or callback error raises
 /// `KeyboardInterrupt`. A call started later is not affected.
+fn pooled<T: Send>(threads: usize, f: impl FnOnce() -> PyResult<T> + Send) -> PyResult<T> {
+    try_with_threads(threads, f).map_err(PyRuntimeError::new_err)?
+}
+
 fn run_interruptible<T: Send>(
     py: Python<'_>,
     slot: &Mutex<Option<PyErr>>,
@@ -382,10 +387,9 @@ impl PyAlignments {
         if let Ok(slice) = index.cast::<PySlice>() {
             let ix = slice.indices(self.n() as isize)?;
             let mut out = Vec::with_capacity(ix.slicelength);
-            let mut i = ix.start;
-            for _ in 0..ix.slicelength {
+            for k in 0..ix.slicelength {
+                let i = ix.start + k as isize * ix.step;
                 out.push(parse_links(self.line(i as usize)));
-                i += ix.step;
             }
             return Ok(out.into_pyobject(py)?.into_any().unbind());
         }
@@ -465,7 +469,8 @@ impl AlignmentsIter {
 }
 
 fn write_file(path: &Path, bytes: &[u8]) -> PyResult<()> {
-    std::fs::write(path, bytes).map_err(|e| io_err(&e, format!("{}: {e}", path.display())))
+    write_atomic(path, |w| w.write_all(bytes))
+        .map_err(|e| io_err(&e, format!("{}: {e}", path.display())))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -524,8 +529,9 @@ impl Inner {
             (None, Some(d)) => {
                 let d = parse_direction(d)?;
                 if !self.has(d) {
+                    let have = if d == Direction::Forward { "inv" } else { "fwd" };
                     return Err(PyValueError::new_err(format!(
-                        "the model has no '{}' direction",
+                        "the model has no '{}' direction (only {have})",
                         d.name()
                     )));
                 }
@@ -838,15 +844,18 @@ impl PyModel {
             scores,
             exact,
             accumulate,
-            accumulate_limit: Some(limit_mb << 20),
+            accumulate_limit: Some(mib_to_bytes(limit_mb).map_err(PyValueError::new_err)?),
         };
+        align_config(&inner.model, &cfg)
+            .and_then(|c| c.validate())
+            .map_err(PyValueError::new_err)?;
         let src = text_arg(src, "src")?;
         let tgt = tgt.map(|t| text_arg(t, "tgt")).transpose()?;
         let slot = Mutex::new(None);
         let reporter = Reporter::new(progress.as_ref(), &slot);
         let (text, scores, warnings) =
             run_interruptible(py, &slot, || -> PyResult<AlignedText> {
-                with_threads(threads, || {
+                pooled(threads, || {
                     let bitext = load_bitext(src, tgt, &inner.model.options.text)?;
                     let mut warnings = corpus_warnings(&bitext);
                     let out = if fast {
@@ -942,7 +951,7 @@ fn train(
         priors: None,
         keep_model: true,
         accumulate,
-        accumulate_limit: accumulate_limit << 20,
+        accumulate_limit: mib_to_bytes(accumulate_limit).map_err(PyValueError::new_err)?,
     };
     cfg.validate().map_err(PyValueError::new_err)?;
     let src = text_arg(src, "src")?;
@@ -954,7 +963,7 @@ fn train(
         py,
         &slot,
         || -> PyResult<(Trained, usize, Vec<usize>, Vec<String>)> {
-            with_threads(threads, || {
+            pooled(threads, || {
                 if let Some(p) = &priors {
                     cfg.priors = Some(Arc::new(read_priors(p)?));
                 }
@@ -1017,7 +1026,7 @@ fn make_priors<'py>(
     let tgt = tgt.map(|t| text_arg(t, "tgt")).transpose()?;
     let slot = Mutex::new(None);
     let buf = run_interruptible(py, &slot, || -> PyResult<Vec<u8>> {
-        with_threads(threads, || {
+        pooled(threads, || {
             let bitext = load_bitext(src, tgt, &opts)?;
             let ps = core_make_priors(&bitext, &fwd, &rev).map_err(PyValueError::new_err)?;
             let mut buf = Vec::new();
@@ -1058,7 +1067,7 @@ fn estimate(
     let model = model.map(|m| m.inner.clone());
     let slot = Mutex::new(None);
     let est = run_interruptible(py, &slot, || -> PyResult<Estimate> {
-        with_threads(threads, || {
+        pooled(threads, || {
             if let Some(inner) = &model {
                 let m = &inner.model;
                 let mut est = estimate_model(&m.options.text, m.segmentation.as_ref());
