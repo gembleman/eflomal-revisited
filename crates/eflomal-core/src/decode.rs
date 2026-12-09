@@ -403,7 +403,7 @@ fn decode_sentence(
 mod tests {
     use super::*;
     use crate::bitext::{Bitext, TextOptions};
-    use crate::chain::ChainConfig;
+    use crate::chain::{ChainConfig, Storage};
     use crate::model::{Hyper, Plain};
     use crate::oracle::run_chain;
     use crate::rng::chain_of;
@@ -429,7 +429,8 @@ mod tests {
                     iters,
                     sampler: 0,
                     priors: None,
-                    accumulate: false,
+                    accumulate: Storage::None,
+                    spill_dir: None,
                 };
                 let ch = run_chain(&v, &cfg, &|_| {});
                 let p = Params::new(&cfg.hyper, v.tgt.n_types() - 1);
@@ -526,7 +527,7 @@ mod tests {
         )
         .unwrap();
         for dir in [Direction::Forward, Direction::Inverse] {
-            for accumulate in [false, true] {
+            for accumulate in [Storage::None, Storage::Memory] {
                 let v = b.view(dir);
                 let cfg = ChainConfig {
                     seed: 1,
@@ -535,6 +536,7 @@ mod tests {
                     sampler: 0,
                     priors: None,
                     accumulate,
+                    spill_dir: None,
                 };
                 let chains: Vec<_> = (0..2)
                     .map(|s| {
@@ -589,7 +591,8 @@ mod tests {
             iters: [2, 2, 3],
             sampler: 0,
             priors: None,
-            accumulate: true,
+            accumulate: Storage::Memory,
+            spill_dir: None,
         };
         let chains = vec![run_chain(&v, &cfg, &|_| {})];
         let p = Params::new(&cfg.hyper, v.tgt.n_types() - 1);

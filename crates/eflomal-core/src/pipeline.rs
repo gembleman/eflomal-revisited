@@ -3,21 +3,22 @@
 //! a model plus Pharaoh alignments.
 //!
 //! [`train`] runs every chain (direction × sampler) as one task of the current rayon pool, with
-//! the block-parallel sampler ([`crate::sampler`]) with one block (`exact`) or, without `exact`,
-//! with several (an approximation); then the decode pass of each direction. With priors (a
+//! the block-parallel sampler ([`crate::sampler`]) with one block ([`Sampler::Sequential`]) or
+//! with several ([`Sampler::Block`], an approximation); then the decode pass of each direction. With priors (a
 //! priors file or a saved model) their counts are added to the hyperparameters;
 //! [`align`] is training on new text with a saved model as priors, [`align_fast`] the
 //! deterministic decode of a saved model's HMM.
 
 use std::borrow::Borrow;
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use rayon::prelude::*;
 
 use crate::bitext::{Bitext, TextOptions};
-use crate::chain::{Chain, ChainConfig};
+use crate::chain::{Chain, ChainConfig, Storage};
 use crate::decode::{decode_parts, join_parts, Decoded};
 use crate::io::{Direction, Model, ModelOptions};
 use crate::model::last_model;
@@ -44,6 +45,59 @@ impl Directions {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sampler {
+    Sequential,
+    Block,
+}
+
+impl Sampler {
+    pub fn name(self) -> &'static str {
+        match self {
+            Sampler::Sequential => "sequential",
+            Sampler::Block => "block",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Estimator {
+    Eq22,
+    FinalState,
+}
+
+impl Estimator {
+    pub fn name(self) -> &'static str {
+        match self {
+            Estimator::Eq22 => "eq22",
+            Estimator::FinalState => "final-state",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Decoding {
+    pub sampler: Sampler,
+    pub estimator: Estimator,
+    pub sweeps: usize,
+    pub samplers: usize,
+    pub storage: Storage,
+}
+
+impl fmt::Display for Decoding {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "decoding: {} sampler, {} estimator, {} sweeps x {} samplers, accumulator storage: {}",
+            self.sampler.name(),
+            self.estimator.name(),
+            self.sweeps,
+            self.samplers,
+            self.storage.name()
+        )
+    }
+}
+
 /// All options of a training run (the text options are given when the corpus is read).
 #[derive(Clone, Debug)]
 pub struct TrainConfig {
@@ -62,20 +116,18 @@ pub struct TrainConfig {
     pub iters: [Option<usize>; 3],
     /// Keep the score of every pair ([`Trained::fwd_scores`], [`Trained::inv_scores`]).
     pub scores: bool,
-    /// Run each chain with the exact sequential sampler (paper §2.3, the default) instead of
-    /// the block-parallel one (an approximation that reads the counts of the round start).
-    pub exact: bool,
+    pub sampler: Sampler,
     /// Prior counts added to the hyperparameters (a priors file or a saved model).
     pub priors: Option<Arc<PriorSet>>,
     /// Build the [`Model`] of the run (for saving).
     pub keep_model: bool,
-    /// Eq. 22: decode from the average of the conditionals of every sweep of the last model.
-    /// `None` does so while the buffers fit `accumulate_limit` and otherwise decodes from the
-    /// final-state conditional of each sampler (a warning in [`Trained::warnings`]);
-    /// `Some(true)` refuses to run above the limit; `Some(false)` never accumulates.
-    pub accumulate: Option<bool>,
-    /// Bytes the `accumulate` buffers may need.
+    /// `None` decodes with Eq. 22: in memory while the buffers fit `accumulate_limit`, else in
+    /// unnamed files of `spill_dir` if that directory has room, else (a warning in
+    /// [`Trained::warnings`]) from the final state. `Some(Eq22)` fails instead of the last
+    /// fallback; `Some(FinalState)` never accumulates.
+    pub estimator: Option<Estimator>,
     pub accumulate_limit: u64,
+    pub spill_dir: Option<PathBuf>,
 }
 
 /// Default [`TrainConfig::accumulate_limit`]: 4 GiB.
@@ -88,6 +140,99 @@ const MIB: f64 = (1u64 << 20) as f64;
 pub fn mib_to_bytes(mib: u64) -> Result<u64, String> {
     mib.checked_mul(1 << 20)
         .ok_or_else(|| format!("accumulate limit must be below 2^44 MiB, got {mib}"))
+}
+
+pub const SPILL_MARGIN: u64 = 1 << 30;
+
+#[derive(Clone, Debug)]
+pub struct Spill {
+    pub available: Result<u64, String>,
+    pub tmpfs: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccPlan {
+    pub estimator: Estimator,
+    pub storage: Storage,
+    pub warning: Option<String>,
+}
+
+pub fn probe_spill(dir: &Path) -> Spill {
+    let usable = tempfile::tempfile_in(dir)
+        .and_then(|_| fs4::available_space(dir))
+        .map_err(|e| format!("cannot use {} for temporary files: {e}", dir.display()));
+    Spill {
+        available: usable,
+        tmpfs: is_tmpfs(dir),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn is_tmpfs(dir: &Path) -> bool {
+    const TMPFS_MAGIC: i64 = 0x0102_1994;
+    rustix::fs::statfs(dir).is_ok_and(|s| s.f_type as i64 == TMPFS_MAGIC)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_tmpfs(_dir: &Path) -> bool {
+    false
+}
+
+pub fn plan_accumulator(
+    need: u64,
+    limit: u64,
+    requested: Option<Estimator>,
+    spill: impl FnOnce() -> Spill,
+) -> Result<AccPlan, String> {
+    if requested == Some(Estimator::FinalState) {
+        return Ok(AccPlan {
+            estimator: Estimator::FinalState,
+            storage: Storage::None,
+            warning: None,
+        });
+    }
+    if need <= limit {
+        return Ok(AccPlan {
+            estimator: Estimator::Eq22,
+            storage: Storage::Memory,
+            warning: None,
+        });
+    }
+    let spill = spill();
+    let why = match (&spill.available, spill.tmpfs) {
+        (_, true) => "the spill directory is in memory (tmpfs)".to_owned(),
+        (Err(e), _) => e.clone(),
+        (Ok(free), _) if *free < need.saturating_add(SPILL_MARGIN) => format!(
+            "the spill directory has {:.0} MiB free, {:.0} MiB are needed",
+            *free as f64 / MIB,
+            need.saturating_add(SPILL_MARGIN) as f64 / MIB
+        ),
+        _ => {
+            return Ok(AccPlan {
+                estimator: Estimator::Eq22,
+                storage: Storage::Disk,
+                warning: None,
+            })
+        }
+    };
+    let what = format!(
+        "averaging the conditionals of every sweep (paper Eq. 22) needs {:.0} MiB for this corpus, \
+         more than the memory limit of {:.0} MiB, and cannot go to disk: {why}",
+        need as f64 / MIB,
+        limit as f64 / MIB
+    );
+    if requested == Some(Estimator::Eq22) {
+        return Err(format!(
+            "{what} (raise --accumulate-limit or point --spill-dir at a disk with room)"
+        ));
+    }
+    Ok(AccPlan {
+        estimator: Estimator::FinalState,
+        storage: Storage::None,
+        warning: Some(format!(
+            "{what}: the final-state conditional of each sampler decides the links"
+        )),
+    })
 }
 
 /// Bytes the `accumulate` buffers of `cfg` need on `bitext`: Σ J · (I + 1) `f32` per chain.
@@ -128,11 +273,12 @@ impl Default for TrainConfig {
             length: 1.0,
             iters: [None; 3],
             scores: false,
-            exact: true,
+            sampler: Sampler::Sequential,
             priors: None,
             keep_model: false,
-            accumulate: None,
+            estimator: None,
             accumulate_limit: ACCUMULATE_LIMIT,
+            spill_dir: None,
         }
     }
 }
@@ -209,6 +355,7 @@ pub struct Trained {
     pub iterations: [usize; 3],
     /// Notes for the front ends (the accumulation fell back to the final-state conditional).
     pub warnings: Vec<String>,
+    pub decoding: Option<Decoding>,
     /// The model of the run, with [`TrainConfig::keep_model`].
     pub model: Option<Model>,
 }
@@ -270,25 +417,17 @@ pub fn train(
 ) -> Result<Trained, String> {
     cfg.validate()?;
     let mut warnings = Vec::new();
-    let need = accumulate_bytes(bitext, cfg);
-    let over = need > cfg.accumulate_limit;
-    if over && cfg.accumulate == Some(true) {
-        return Err(format!(
-            "--accumulate needs {:.0} MiB for this corpus, more than the limit of {:.0} MiB \
-             (raise it with --accumulate-limit)",
-            need as f64 / MIB,
-            cfg.accumulate_limit as f64 / MIB
-        ));
-    }
-    if over && cfg.accumulate.is_none() {
-        warnings.push(format!(
-            "averaging the conditionals of every sweep (paper Eq. 22) needs {:.0} MiB for this \
-             corpus, more than the limit of {:.0} MiB: the final-state conditional of each sampler \
-             decides the links (raise the limit with --accumulate-limit)",
-            need as f64 / MIB,
-            cfg.accumulate_limit as f64 / MIB
-        ));
-    }
+    let spill_dir: Arc<Path> = match &cfg.spill_dir {
+        Some(d) => Arc::from(d.as_path()),
+        None => Arc::from(std::env::temp_dir()),
+    };
+    let plan = plan_accumulator(
+        accumulate_bytes(bitext, cfg),
+        cfg.accumulate_limit,
+        cfg.estimator,
+        || probe_spill(&spill_dir),
+    )?;
+    warnings.extend(plan.warning.clone());
     // nothing to align: no sweeps (and so no progress events) - the schedule of an empty
     // corpus would be 1,250/1,250/5,000 sweeps of nothing; the output (empty lines), the
     // warnings and the model are the same
@@ -303,7 +442,22 @@ pub fn train(
         bitext.target.n_tokens(),
         bitext.len(),
     )?;
-    let accumulate = cfg.accumulate != Some(false) && !over && last_model(&iters) > 0;
+    let last = last_model(&iters);
+    let (estimator, accumulate) = if last > 0 {
+        (plan.estimator, plan.storage)
+    } else {
+        (Estimator::FinalState, Storage::None)
+    };
+    let decoding = Decoding {
+        sampler: cfg.sampler,
+        estimator,
+        sweeps: match estimator {
+            Estimator::Eq22 => iters[usize::from(last) - 1],
+            Estimator::FinalState => usize::from(last > 0),
+        },
+        samplers: cfg.samplers,
+        storage: accumulate,
+    };
     let dirs = cfg.directions.list();
     // the priors of each direction in this corpus's ids
     let tables: Vec<Option<DirTable>> = dirs
@@ -338,8 +492,9 @@ pub fn train(
         sampler: s,
         priors: dir_priors[n].clone(),
         accumulate,
+        spill_dir: (accumulate == Storage::Disk).then(|| spill_dir.clone()),
     };
-    let mut chains: Vec<Chain> = if cfg.exact {
+    let mut chains: Vec<Chain> = if cfg.sampler == Sampler::Sequential {
         let layout = Layout {
             blocks: 1,
             round: Layout::default().round,
@@ -385,6 +540,7 @@ pub fn train(
     let mut out = Trained {
         iterations: iters,
         warnings,
+        decoding: Some(decoding),
         ..Trained::default()
     };
     let t_model = crate::timing::start();
@@ -448,9 +604,10 @@ pub struct AlignConfig {
     pub length: Option<f64>,
     pub iters: [Option<usize>; 3],
     pub scores: bool,
-    pub exact: bool,
-    pub accumulate: Option<bool>,
+    pub sampler: Sampler,
+    pub estimator: Option<Estimator>,
     pub accumulate_limit: Option<u64>,
+    pub spill_dir: Option<PathBuf>,
 }
 
 impl Default for AlignConfig {
@@ -462,9 +619,10 @@ impl Default for AlignConfig {
             length: None,
             iters: [None; 3],
             scores: false,
-            exact: true,
-            accumulate: None,
+            sampler: Sampler::Sequential,
+            estimator: None,
             accumulate_limit: None,
+            spill_dir: None,
         }
     }
 }
@@ -490,11 +648,12 @@ pub fn align_config(model: &Model, a: &AlignConfig) -> Result<TrainConfig, Strin
         length: a.length.unwrap_or(1.0),
         iters: a.iters,
         scores: a.scores,
-        exact: a.exact,
+        sampler: a.sampler,
         priors: Some(Arc::new(model.prior_set())),
         keep_model: false,
-        accumulate: a.accumulate,
+        estimator: a.estimator,
         accumulate_limit: a.accumulate_limit.unwrap_or(ACCUMULATE_LIMIT),
+        spill_dir: a.spill_dir.clone(),
     })
 }
 
@@ -729,11 +888,11 @@ mod tests {
             tgt.push(b'\n');
         }
         let b = Bitext::from_pair_bytes(&src, &tgt, &TextOptions::default()).unwrap();
-        for exact in [false, true] {
+        for sampler in [Sampler::Block, Sampler::Sequential] {
             let cfg = TrainConfig {
                 iters: [Some(2), Some(2), Some(2)],
                 scores: true,
-                exact,
+                sampler,
                 ..TrainConfig::default()
             };
             let run = |t| with_threads(t, || train(&b, &cfg, &|_| {}).unwrap());
@@ -741,8 +900,8 @@ mod tests {
             assert_eq!(one.iterations, [2, 2, 2]);
             for t in [2, 3, 8] {
                 let o = run(t);
-                assert_eq!(o.fwd, one.fwd, "fwd at {t} threads, exact {exact}");
-                assert_eq!(o.inv, one.inv, "inv at {t} threads, exact {exact}");
+                assert_eq!(o.fwd, one.fwd, "fwd at {t} threads, {sampler:?}");
+                assert_eq!(o.inv, one.inv, "inv at {t} threads, {sampler:?}");
                 assert_eq!(o.fwd_scores, one.fwd_scores, "fwd scores, {t} threads");
                 assert_eq!(o.inv_scores, one.inv_scores, "inv scores, {t} threads");
             }
@@ -804,10 +963,10 @@ mod tests {
                                    FERF\tnope\t1\t3\nFERR\tnope\t2\t3\n",
         )
         .unwrap();
-        for exact in [false, true] {
+        for sampler in [Sampler::Block, Sampler::Sequential] {
             let cfg = TrainConfig {
                 priors: Some(Arc::new(ps.clone())),
-                exact,
+                sampler,
                 ..small_cfg()
             };
             let with = with_threads(2, || train(&b, &cfg, &|_| {}).unwrap());
@@ -815,15 +974,15 @@ mod tests {
                 train(
                     &b,
                     &TrainConfig {
-                        exact,
+                        sampler,
                         ..small_cfg()
                     },
                     &|_| {},
                 )
                 .unwrap()
             });
-            assert_eq!(with.fwd, base.fwd, "exact {exact}");
-            assert_eq!(with.inv, base.inv, "exact {exact}");
+            assert_eq!(with.fwd, base.fwd, "{sampler:?}");
+            assert_eq!(with.inv, base.inv, "{sampler:?}");
         }
     }
 
@@ -860,11 +1019,11 @@ mod tests {
         for src in [&b"a b\na b\n"[..], b"b a\nb a\n"] {
             let b = Bitext::from_pair_bytes(src, b"x\ny\n", &Default::default()).unwrap();
             for model in [2u8, 3] {
-                for (exact, accumulate) in [
-                    (false, Some(false)),
-                    (true, Some(false)),
-                    (false, Some(true)),
-                    (true, Some(true)),
+                for (sampler, estimator) in [
+                    (Sampler::Block, Some(Estimator::FinalState)),
+                    (Sampler::Sequential, Some(Estimator::FinalState)),
+                    (Sampler::Block, Some(Estimator::Eq22)),
+                    (Sampler::Sequential, Some(Estimator::Eq22)),
                 ] {
                     let cfg = TrainConfig {
                         directions: Directions::Forward,
@@ -872,15 +1031,15 @@ mod tests {
                         samplers: 1,
                         iters: [Some(1), Some(1), Some(1)],
                         scores: true,
-                        exact,
-                        accumulate,
+                        sampler,
+                        estimator,
                         priors: Some(Arc::new(ps.clone())),
                         ..TrainConfig::default()
                     };
                     let out = with_threads(1, || train(&b, &cfg, &|_| {}).unwrap());
                     let text = String::from_utf8(out.fwd.unwrap()).unwrap();
                     let scores = out.fwd_scores.unwrap();
-                    let ctx = format!("model {model} exact {exact} acc {accumulate:?}: {text}");
+                    let ctx = format!("model {model} {sampler:?} {estimator:?}: {text}");
                     assert_eq!(text.lines().count(), 2, "{ctx}");
                     assert_eq!(scores.len(), 2, "{ctx}");
                     for (line, score) in text.lines().zip(scores) {
@@ -1183,7 +1342,7 @@ mod tests {
     fn accumulate_decodes_and_respects_its_limit() {
         let b = synthetic(700);
         let cfg = TrainConfig {
-            accumulate: Some(true),
+            estimator: Some(Estimator::Eq22),
             ..small_cfg()
         };
         let one = with_threads(1, || train(&b, &cfg, &|_| {}).unwrap());
@@ -1198,7 +1357,7 @@ mod tests {
         assert_eq!(default.inv_scores, one.inv_scores);
         // on this easy corpus both decodes agree; on an ambiguous one they do not always
         let last = TrainConfig {
-            accumulate: Some(false),
+            estimator: Some(Estimator::FinalState),
             ..small_cfg()
         };
         let plain = train(&b, &last, &|_| {}).unwrap();
@@ -1212,14 +1371,14 @@ mod tests {
         let differs = (1..=20).any(|seed| {
             let c = TrainConfig {
                 seed,
-                accumulate: Some(false),
+                estimator: Some(Estimator::FinalState),
                 ..small_cfg()
             };
             let p = train(&amb, &c, &|_| {}).unwrap();
             let a = train(
                 &amb,
                 &TrainConfig {
-                    accumulate: Some(true),
+                    estimator: Some(Estimator::Eq22),
                     ..c
                 },
                 &|_| {},
@@ -1230,8 +1389,10 @@ mod tests {
         assert!(differs);
         let need = accumulate_bytes(&b, &cfg);
         assert!(need > 0);
+        let nowhere = std::env::temp_dir().join("eflomal-no-such-spill-dir");
         let tight = TrainConfig {
             accumulate_limit: need - 1,
+            spill_dir: Some(nowhere),
             ..cfg.clone()
         };
         assert!(train(&b, &tight, &|_| {})
@@ -1241,9 +1402,8 @@ mod tests {
         let over = train(
             &b,
             &TrainConfig {
-                accumulate: None,
-                accumulate_limit: need - 1,
-                ..cfg.clone()
+                estimator: None,
+                ..tight
             },
             &|_| {},
         )
@@ -1251,21 +1411,114 @@ mod tests {
         assert_eq!(over.warnings.len(), 1, "{:?}", over.warnings);
         assert_eq!(over.fwd, plain.fwd);
         assert_eq!(over.fwd_scores, plain.fwd_scores);
+        let d = over.decoding.unwrap();
+        assert_eq!(
+            (d.estimator, d.storage, d.sweeps),
+            (Estimator::FinalState, Storage::None, 1)
+        );
+        for estimator in [None, Some(Estimator::Eq22)] {
+            let disk = train(
+                &b,
+                &TrainConfig {
+                    estimator,
+                    accumulate_limit: need - 1,
+                    ..cfg.clone()
+                },
+                &|_| {},
+            )
+            .unwrap();
+            assert!(disk.warnings.is_empty(), "{:?}", disk.warnings);
+            assert_eq!(disk.fwd, one.fwd);
+            assert_eq!(disk.inv, one.inv);
+            assert_eq!(disk.fwd_scores, one.fwd_scores);
+            assert_eq!(disk.inv_scores, one.inv_scores);
+            let d = disk.decoding.unwrap();
+            assert_eq!((d.estimator, d.storage), (Estimator::Eq22, Storage::Disk));
+            assert_eq!(d.sweeps, disk.iterations[2]);
+        }
+        let block = TrainConfig {
+            sampler: Sampler::Block,
+            ..cfg.clone()
+        };
+        let in_memory = train(&b, &block, &|_| {}).unwrap();
+        let on_disk = train(
+            &b,
+            &TrainConfig {
+                accumulate_limit: 0,
+                ..block
+            },
+            &|_| {},
+        )
+        .unwrap();
+        assert_eq!(on_disk.decoding.unwrap().storage, Storage::Disk);
+        assert_eq!(on_disk.fwd, in_memory.fwd);
+        assert_eq!(on_disk.inv_scores, in_memory.inv_scores);
         let exact = TrainConfig {
             accumulate_limit: need,
             ..cfg
         };
-        assert!(train(&b, &exact, &|_| {}).is_ok());
+        let kept = train(&b, &exact, &|_| {}).unwrap();
+        assert_eq!(kept.decoding.unwrap().storage, Storage::Memory);
+    }
+
+    #[test]
+    fn the_plan_follows_memory_then_disk_then_the_final_state() {
+        let gib = 1u64 << 30;
+        let roomy = || Spill {
+            available: Ok(100 * gib),
+            tmpfs: false,
+        };
+        let plan = |need, requested, spill: Spill| {
+            plan_accumulator(need, 4 * gib, requested, move || spill)
+        };
+        let p = plan(gib, None, roomy()).unwrap();
+        assert_eq!((p.estimator, p.storage), (Estimator::Eq22, Storage::Memory));
+        let p = plan(10 * gib, None, roomy()).unwrap();
+        assert_eq!((p.estimator, p.storage), (Estimator::Eq22, Storage::Disk));
+        assert!(p.warning.is_none());
+        let p = plan(10 * gib, Some(Estimator::FinalState), roomy()).unwrap();
+        assert_eq!(
+            (p.estimator, p.storage),
+            (Estimator::FinalState, Storage::None)
+        );
+        assert!(p.warning.is_none());
+        let full = |free| Spill {
+            available: Ok(free),
+            tmpfs: false,
+        };
+        let p = plan(10 * gib, None, full(10 * gib + gib - 1)).unwrap();
+        assert_eq!(
+            (p.estimator, p.storage),
+            (Estimator::FinalState, Storage::None)
+        );
+        assert!(p.warning.unwrap().contains("spill directory has"));
+        let p = plan(10 * gib, None, full(11 * gib)).unwrap();
+        assert_eq!(p.storage, Storage::Disk);
+        let e = plan(10 * gib, Some(Estimator::Eq22), full(10 * gib)).unwrap_err();
+        assert!(e.contains("--spill-dir"), "{e}");
+        let tmpfs = Spill {
+            available: Ok(100 * gib),
+            tmpfs: true,
+        };
+        let p = plan(10 * gib, None, tmpfs.clone()).unwrap();
+        assert_eq!(p.storage, Storage::None);
+        assert!(plan(10 * gib, Some(Estimator::Eq22), tmpfs).is_err());
+        let unknown = Spill {
+            available: Err("no such directory".to_owned()),
+            tmpfs: false,
+        };
+        let p = plan(10 * gib, None, unknown).unwrap();
+        assert!(p.warning.unwrap().contains("no such directory"));
     }
 
     #[test]
     fn scores_are_nonnegative_and_not_in_the_text() {
         let b = synthetic(300);
         for model in 1..=3u8 {
-            for accumulate in [Some(true), Some(false)] {
+            for estimator in [Some(Estimator::Eq22), Some(Estimator::FinalState)] {
                 let cfg = TrainConfig {
                     model,
-                    accumulate,
+                    estimator,
                     ..small_cfg()
                 };
                 let o = train(&b, &cfg, &|_| {}).unwrap();
@@ -1290,8 +1543,9 @@ mod tests {
     #[test]
     fn defaults_are_the_exact_sampler_and_eq_22() {
         let c = TrainConfig::default();
-        assert!(c.exact && c.accumulate.is_none());
-        assert!(AlignConfig::default().exact && AlignConfig::default().accumulate.is_none());
+        assert!(c.sampler == Sampler::Sequential && c.estimator.is_none());
+        let a = AlignConfig::default();
+        assert!(a.sampler == Sampler::Sequential && a.estimator.is_none());
     }
 
     #[test]

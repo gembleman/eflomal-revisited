@@ -146,8 +146,9 @@ def _add_sampling_args(p: argparse.ArgumentParser) -> None:
         "--accumulate",
         action="store_true",
         help="require decoding from the average of the conditionals of every sweep of the last "
-        "model (paper Eq. 22, the default while it fits --accumulate-limit); fail instead of "
-        "falling back to each sampler's final-state conditional",
+        "model (paper Eq. 22, the default: in memory within --accumulate-limit, else in "
+        "--spill-dir); fail instead of falling back to each sampler's final-state conditional "
+        "when neither fits",
     )
     g.add_argument(
         "--no-accumulate",
@@ -160,7 +161,15 @@ def _add_sampling_args(p: argparse.ArgumentParser) -> None:
         type=int,
         default=4096,
         metavar="MB",
-        help="memory the accumulated conditionals may need, in MB (default 4096)",
+        help="memory the accumulated conditionals may use, in MB (default 4096); a larger "
+        "accumulator goes to unnamed temporary files in --spill-dir",
+    )
+    g.add_argument(
+        "--spill-dir",
+        metavar="DIR",
+        help="directory of the temporary files of an accumulator above --accumulate-limit "
+        "(default: the system temporary directory); needs the accumulator size plus 1 GiB "
+        "free and must not be a tmpfs",
     )
 
 
@@ -176,7 +185,17 @@ def _sampling_kwargs(args: argparse.Namespace) -> dict:
         "exact": not args.block_sampler,
         "accumulate": True if args.accumulate else (False if args.no_accumulate else None),
         "accumulate_limit": args.accumulate_limit,
+        "spill_dir": args.spill_dir,
     }
+
+
+def _decoding_line(d: dict | None) -> str | None:
+    if d is None:
+        return None
+    return (
+        f"decoding: {d['sampler']} sampler, {d['estimator']} estimator, "
+        f"{d['sweeps']} sweeps x {d['samplers']} samplers, accumulator storage: {d['storage']}"
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -489,6 +508,7 @@ def _cmd_train(args: argparse.Namespace) -> None:
     logger.info(
         "trained (iterations %d/%d/%d), %.1f s", it[0], it[1], it[2], time.perf_counter() - t0
     )
+    logger.info("%s", _decoding_line(model.training_decoding))
     prefix = args.output
     for d in model.directions:
         if prefix is None:
@@ -511,11 +531,15 @@ def _cmd_align(args: argparse.Namespace) -> None:
     if len(files) not in (2, 3):
         raise ValueError("usage: eflomalr align MODEL SRC [TGT]")
     if args.fast and (
-        args.scores or args.block_sampler or args.accumulate or args.no_accumulate
+        args.scores
+        or args.block_sampler
+        or args.accumulate
+        or args.no_accumulate
+        or args.spill_dir
     ):
         raise ValueError(
-            "--fast cannot be combined with --scores, --block-sampler, --accumulate or "
-            "--no-accumulate"
+            "--fast cannot be combined with --scores, --block-sampler, --accumulate, "
+            "--no-accumulate or --spill-dir"
         )
     if args.scores and (args.symmetrize or args.output is None):
         raise ValueError("--scores needs --output and one direction (no --symmetrize)")
@@ -543,6 +567,8 @@ def _cmd_align(args: argparse.Namespace) -> None:
             **_sampling_kwargs(args),
         )
     logger.info("aligned, %.1f s", time.perf_counter() - t0)
+    if result.decoding is not None:
+        logger.info("%s", _decoding_line(result.decoding))
     _write_bytes(args.output, result.to_bytes())
     if args.scores:
         result.write_scores(f"{args.output}.scores")

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import logging
+import os
 import subprocess
+import tempfile
 import warnings
 
 import eflomalr
@@ -183,12 +185,40 @@ def test_scores(corpus, tmp_path):
 def test_accumulate_above_the_limit_warns_or_refuses(corpus):
     src, tgt, _ = corpus
     last = eflomalr.train(src, tgt, accumulate=False, scores=True, **FAST)
+    nowhere = os.path.join(tempfile.gettempdir(), "eflomal-no-such-spill-dir")
     with pytest.warns(RuntimeWarning, match="final-state"):
-        over = eflomalr.train(src, tgt, accumulate_limit=0, scores=True, **FAST)
+        over = eflomalr.train(
+            src, tgt, accumulate_limit=0, spill_dir=nowhere, scores=True, **FAST
+        )
     assert over.alignments(direction="fwd").to_bytes() == last.alignments(direction="fwd").to_bytes()
     assert over.training_warnings and "final-state" in over.training_warnings[0]
+    d = over.training_decoding
+    assert (d["estimator"], d["storage"], d["sweeps"]) == ("final-state", "none", 1)
     with pytest.raises(ValueError, match="accumulate"):
-        eflomalr.train(src, tgt, accumulate=True, accumulate_limit=0, **FAST)
+        eflomalr.train(src, tgt, accumulate=True, accumulate_limit=0, spill_dir=nowhere, **FAST)
+
+
+def test_accumulate_above_the_limit_spills_to_disk(corpus, tmp_path):
+    src, tgt, _ = corpus
+    mem = eflomalr.train(src, tgt, scores=True, **FAST)
+    assert mem.training_decoding["estimator"] == "eq22"
+    assert mem.training_decoding["storage"] == "memory"
+    disk = eflomalr.train(src, tgt, accumulate_limit=0, spill_dir=tmp_path, scores=True, **FAST)
+    assert disk.training_decoding["estimator"] == "eq22"
+    assert disk.training_decoding["storage"] == "disk"
+    assert not disk.training_warnings
+    for d in ("fwd", "inv"):
+        a, b = mem.alignments(direction=d), disk.alignments(direction=d)
+        assert a.to_bytes() == b.to_bytes()
+        assert [a.score(i) for i in range(len(a))] == [b.score(i) for i in range(len(b))]
+    assert disk.alignments(direction="fwd").decoding == disk.training_decoding
+    assert not list(tmp_path.iterdir())
+    out = disk.align_many(src[:20], tgt[:20], direction="fwd", accumulate_limit=0,
+                          spill_dir=tmp_path)
+    assert out.decoding["storage"] == "disk"
+    assert disk.align_many(src[:20], tgt[:20], direction="fwd", fast=True).decoding is None
+    with pytest.raises(ValueError, match="spill_dir"):
+        disk.align_many(src[:20], tgt[:20], direction="fwd", fast=True, spill_dir=tmp_path)
 
 
 def test_max_len_keeps_line_correspondence(corpus):
@@ -274,7 +304,11 @@ def test_callback_exception_stops_training(corpus):
         ({"lex_alpha": 0.0}, ValueError, "alpha"),
         ({"callback": 3}, TypeError, "callback"),
         ({"priors": 3}, TypeError, "priors"),
-        ({"accumulate": True, "accumulate_limit": 0}, ValueError, "accumulate"),
+        (
+            {"accumulate": True, "accumulate_limit": 0, "spill_dir": "/nonexistent/spill"},
+            ValueError,
+            "accumulate",
+        ),
     ],
 )
 def test_train_validation(corpus, kwargs, exc, match):

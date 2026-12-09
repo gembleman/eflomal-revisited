@@ -25,6 +25,8 @@ class Alignments:
     def __iter__(self) -> Iterator[list[_Link]]: ...
     def pharaoh(self, i: int) -> str:
         """Pharaoh-format line of alignment ``i`` (no score)."""
+    @property
+    def decoding(self) -> dict[str, str | int] | None: ...
     def score(self, i: int) -> float | None:
         """The score of line ``i``, or ``None`` without scores."""
     def write_scores(self, path: _Path) -> None:
@@ -52,6 +54,8 @@ class Model:
     @property
     def training_warnings(self) -> list[str]: ...
     @property
+    def training_decoding(self) -> dict[str, str | int] | None: ...
+    @property
     def options(self) -> tuple[int, int, int, float, float, float, float, _Text]: ...
     @property
     def segmentation(
@@ -78,7 +82,7 @@ class Model:
         threads: int,
         scores: bool,
         fast: bool,
-        sampling: tuple[int | None, int | None, float, _Iters, bool, bool | None, int],
+        sampling: tuple[int | None, int | None, float, _Iters, bool, bool | None, int, str | None],
         progress: _Progress | None = None,
     ) -> Alignments: ...
 
@@ -101,6 +105,7 @@ def train(
     accumulate_limit: int,
     segment: str = "auto",
     progress: _Progress | None = None,
+    spill_dir: str | None = None,
 ) -> Model: ...
 def estimate(
     src: str | list[str],

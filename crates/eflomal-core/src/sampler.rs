@@ -27,7 +27,7 @@ use rayon::prelude::*;
 
 use crate::bitext::View;
 use crate::cancel;
-use crate::chain::{acc_offsets, accumulate_into, null_fraction, Chain, ChainConfig};
+use crate::chain::{acc_offsets, accumulate_into, null_fraction, Acc, Chain, ChainConfig, Storage};
 use crate::counts::{
     fert_counts, jump_counts, lex_counts, sentence_fertility, JumpCounts, LexCounts,
     SentenceGather, FERT_CATS, F_MAX, JUMP_BUCKETS, MAX_JUMP, NULL,
@@ -868,6 +868,11 @@ fn new_blocks(k_n: usize, layout: Layout) -> Vec<Block> {
         .collect()
 }
 
+fn new_acc(len: usize, cfg: &ChainConfig) -> Acc {
+    Acc::zeroed(len, cfg.accumulate, cfg.spill_dir.as_deref())
+        .unwrap_or_else(|e| panic!("cannot create the accumulator file: {e}"))
+}
+
 /// Run one chain through the whole schedule with the block-parallel sweep and prepare it for
 /// the decode pass, as the reference `oracle::run_chain` (test-only).
 pub fn run_chain(
@@ -904,12 +909,12 @@ fn run_chain_with(
         jump: JumpCounts::default(),
         ratio: Vec::new(),
         model: 1,
-        acc: Vec::new(),
+        acc: Acc::default(),
     };
     let last = last_model(&cfg.iters);
-    let acc_off = cfg.accumulate.then(|| acc_offsets(view));
+    let acc_off = (cfg.accumulate != Storage::None).then(|| acc_offsets(view));
     if let Some(ao) = &acc_off {
-        ch.acc = vec![0.0; ao[view.len()]];
+        ch.acc = new_acc(ao[view.len()], cfg);
     }
     let k_n = view.len();
     let mut blocks = new_blocks(k_n, layout);
@@ -1039,7 +1044,7 @@ pub fn run_chains<'a>(
             let p = cfg.params(&view);
             let chain = chain_of(&view, cfg.sampler);
             let last = last_model(&cfg.iters);
-            let acc_off = cfg.accumulate.then(|| acc_offsets(&view));
+            let acc_off = (cfg.accumulate != Storage::None).then(|| acc_offsets(&view));
             let blocks = new_blocks(view.len(), layout)
                 .into_iter()
                 .map(UnsafeCell::new)
@@ -1063,7 +1068,7 @@ pub fn run_chains<'a>(
                         jump: JumpCounts::default(),
                         ratio: Vec::new(),
                         model: 1,
-                        acc: Vec::new(),
+                        acc: Acc::default(),
                     },
                     m: 0,
                     it: 0,
@@ -1102,7 +1107,7 @@ fn start_chain<'s>(run: &'s Run<'_>, s: &rayon::Scope<'s>) {
     st.ch.align = align;
     st.ch.lex = lex;
     if let Some(ao) = &run.acc_off {
-        st.ch.acc = vec![0.0; ao[v.len()]];
+        st.ch.acc = new_acc(ao[v.len()], &run.cfg);
     }
     st.align = st.ch.align.as_mut_ptr();
     st.acc = st.ch.acc.as_mut_ptr();
@@ -1345,7 +1350,8 @@ mod tests {
             iters,
             sampler,
             priors: None,
-            accumulate: false,
+            accumulate: Storage::None,
+            spill_dir: None,
         }
     }
 
@@ -1381,7 +1387,8 @@ mod tests {
             let v = b.view(dir);
             for iters in [[3, 0, 0], [1, 2, 0], [1, 1, 3]] {
                 let c = ChainConfig {
-                    accumulate: true,
+                    accumulate: Storage::Memory,
+                    spill_dir: None,
                     ..cfg(iters, 2)
                 };
                 let want = oracle::run_chain(&v, &c, &|_| {});
@@ -1503,7 +1510,8 @@ mod tests {
                 .flat_map(|d| {
                     (0..3).map(move |s| {
                         let c = ChainConfig {
-                            accumulate: acc,
+                            accumulate: if acc { Storage::Memory } else { Storage::None },
+                            spill_dir: None,
                             ..cfg(iters, s)
                         };
                         (d, c)

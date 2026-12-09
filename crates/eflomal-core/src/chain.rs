@@ -1,4 +1,10 @@
+use std::fs::File;
+use std::ops::{Deref, DerefMut};
+use std::path::Path;
 use std::sync::Arc;
+
+use fs4::FileExt;
+use memmap2::MmapMut;
 
 use crate::bitext::View;
 use crate::counts::{JumpCounts, LexCounts, NULL};
@@ -17,7 +23,83 @@ pub struct ChainConfig {
     /// Prior counts of the chain's direction, in the view's ids.
     pub priors: Option<Arc<DirPriors>>,
     /// Add up the normalised conditionals of every sweep of the last model ([`Chain::acc`]).
-    pub accumulate: bool,
+    pub accumulate: Storage,
+    pub spill_dir: Option<Arc<Path>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Storage {
+    Memory,
+    Disk,
+    None,
+}
+
+impl Storage {
+    pub fn name(self) -> &'static str {
+        match self {
+            Storage::Memory => "memory",
+            Storage::Disk => "disk",
+            Storage::None => "none",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum Acc {
+    Memory(Vec<f32>),
+    Disk { map: MmapMut, _file: File },
+}
+
+impl Default for Acc {
+    fn default() -> Self {
+        Acc::Memory(Vec::new())
+    }
+}
+
+impl Acc {
+    pub fn zeroed(len: usize, storage: Storage, spill_dir: Option<&Path>) -> std::io::Result<Acc> {
+        if storage != Storage::Disk || len == 0 {
+            return Ok(Acc::Memory(vec![0.0; len]));
+        }
+        let dir = spill_dir.ok_or_else(|| std::io::Error::other("no spill directory"))?;
+        let file = tempfile::tempfile_in(dir)?;
+        file.allocate(4 * len as u64)?;
+        let map = unsafe { MmapMut::map_mut(&file)? };
+        Ok(Acc::Disk { map, _file: file })
+    }
+
+    pub fn storage(&self) -> Storage {
+        match self {
+            Acc::Memory(v) if v.is_empty() => Storage::None,
+            Acc::Memory(_) => Storage::Memory,
+            Acc::Disk { .. } => Storage::Disk,
+        }
+    }
+}
+
+impl Deref for Acc {
+    type Target = [f32];
+    fn deref(&self) -> &[f32] {
+        match self {
+            Acc::Memory(v) => v,
+            Acc::Disk { map, .. } => bytemuck::cast_slice(map),
+        }
+    }
+}
+
+impl DerefMut for Acc {
+    fn deref_mut(&mut self) -> &mut [f32] {
+        match self {
+            Acc::Memory(v) => v,
+            Acc::Disk { map, .. } => bytemuck::cast_slice_mut(map),
+        }
+    }
+}
+
+impl PartialEq for Acc {
+    fn eq(&self, other: &Acc) -> bool {
+        **self == **other
+    }
 }
 
 impl ChainConfig {
@@ -29,7 +111,7 @@ impl ChainConfig {
 }
 
 /// The state of one chain.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct Chain {
     /// a_j per target token of the view (same offsets as the view's target side); [`EPS`] =
     /// NULL.
@@ -44,7 +126,7 @@ pub struct Chain {
     /// With [`ChainConfig::accumulate`]: per sampled target token the sum of its normalised
     /// conditionals (I + 1 values, ε last) over the sweeps of the last model, at the offsets
     /// of [`acc_offsets`]; otherwise empty.
-    pub acc: Vec<f32>,
+    pub acc: Acc,
 }
 
 /// Start of each sentence's accumulator block: J · (I + 1) values for a sentence with both

@@ -262,6 +262,10 @@ class Model:
         return self._inner.training_warnings
 
     @property
+    def training_decoding(self) -> dict[str, str | int] | None:
+        return self._inner.training_decoding
+
+    @property
     def iterations(self) -> tuple[int, int, int] | None:
         """Iterations of Model 1, 2 and 3 that the training run sampled, or ``None`` for a
         loaded model."""
@@ -455,6 +459,7 @@ class Model:
         exact: bool = True,
         accumulate: bool | None = None,
         accumulate_limit: int = 4096,
+        spill_dir: str | os.PathLike[str] | None = None,
         callback: Callable[[Progress], None] | None = None,
     ) -> Alignments:
         """Align new sentence pairs with the model.
@@ -476,11 +481,14 @@ class Model:
                 :meth:`Alignments.write_scores`); needs ``direction``.
             fast: Decode deterministically without sampling: per sentence the exact posterior
                 of the Model-2 HMM with the model's counts as parameters (``align --fast``).
-                Much faster; no seed; ``exact`` and ``accumulate`` do not apply (``exact=False``
-                or an ``accumulate`` value is an error).
+                Much faster; no seed; ``exact``, ``accumulate`` and ``spill_dir`` do not apply
+                (``exact=False``, an ``accumulate`` or a ``spill_dir`` value is an error);
+                :attr:`Alignments.decoding` is ``None``.
             seed, samplers: Override the model's.
-            length, ibm1_iters, hmm_iters, fert_iters, exact, accumulate, accumulate_limit:
-                As for :func:`train`.
+            length, ibm1_iters, hmm_iters, fert_iters, exact, accumulate, accumulate_limit,
+            spill_dir:
+                As for :func:`train`. :attr:`Alignments.decoding` of the result tells what was
+                used.
             callback: As for :func:`train`.
 
         A model trained on a large corpus has large counts: they can dominate the counts of a
@@ -505,6 +513,7 @@ class Model:
             bool(exact),
             None if accumulate is None else bool(accumulate),
             _accumulate_limit(accumulate_limit),
+            _path_arg(spill_dir, "spill_dir"),
         )
         return self._inner.align_many(
             text_source(src, "src"),
@@ -551,6 +560,7 @@ def train(
     exact: bool = True,
     accumulate: bool | None = None,
     accumulate_limit: int = 4096,
+    spill_dir: str | os.PathLike[str] | None = None,
     callback: Callable[[Progress], None] | None = None,
 ) -> Model:
     """Train eflomal's Bayesian alignment model by collapsed Gibbs sampling.
@@ -605,12 +615,16 @@ def train(
             with a different but equally deterministic result.
         accumulate: Decode from the average over the samplers and over every sweep of the last
             model of the normalised conditionals (paper Eq. 22). ``None`` (default) does so
-            while it fits ``accumulate_limit`` and otherwise averages only each sampler's
-            final-state conditional (the chain's end state, not Eq. 22), with a
-            :class:`RuntimeWarning`; ``True`` raises :class:`ValueError` instead of falling
-            back; ``False`` uses the final-state conditional only. The conditionals need
-            ``4 · Σ J·(I+1)`` bytes per sampler and direction.
-        accumulate_limit: The most MB the conditionals may need.
+            in memory while it fits ``accumulate_limit``, in unnamed temporary files of
+            ``spill_dir`` above it if that directory has room (the size plus 1 GiB free, not a
+            tmpfs), and otherwise averages only each sampler's final-state conditional (the
+            chain's end state, not Eq. 22), with a :class:`RuntimeWarning`; ``True`` raises
+            :class:`ValueError` instead of that last fallback; ``False`` uses the final-state
+            conditional only. The conditionals need ``4 · Σ J·(I+1)`` bytes per sampler and
+            direction. :attr:`Model.training_decoding` tells what was used.
+        accumulate_limit: The most MB of conditionals kept in memory.
+        spill_dir: Directory of the temporary files of conditionals above
+            ``accumulate_limit`` (default: the system temporary directory).
         callback: Called with a :class:`Progress` after every iteration of every sampler (from
             a worker thread; samplers and directions run concurrently). An exception raised by
             it stops training and propagates. Progress is also logged to the ``eflomalr``
@@ -666,6 +680,7 @@ def train(
         _accumulate_limit(accumulate_limit),
         _segment(segment),
         _progress_hook(callback),
+        spill_dir=_path_arg(spill_dir, "spill_dir"),
     )
     for message in inner.training_warnings:
         warnings.warn(message, RuntimeWarning, stacklevel=2)

@@ -128,7 +128,11 @@ def test_progress_is_logged(tmp_path, joined_file, caplog):
         (["train", "{j}", "-o", "{p}", "-n", "0"], "samplers"),
         (["train", "{j}", "--directions", "fwd", "--scores"], "--scores needs --output"),
         (["train", "{j}", "-o", "{p}", "--accumulate", "--no-accumulate"], "exclude each other"),
-        (["train", "{j}", "-o", "{p}", "--accumulate", "--accumulate-limit", "0"], "--accumulate"),
+        (
+            ["train", "{j}", "-o", "{p}", "--accumulate", "--accumulate-limit", "0",
+             "--spill-dir", "/nonexistent/spill"],
+            "--accumulate",
+        ),
         (["train", "/nonexistent/file", "-o", "{p}"], "/nonexistent/file"),
         (["train", "{j}", "-o", "{p}", "-p", "/nonexistent/priors"], "/nonexistent/priors"),
         (["align", "/nonexistent/model", "{j}"], "/nonexistent/model"),
@@ -312,8 +316,21 @@ def test_out_of_range_numbers_are_refused(tmp_path, joined_file, cli_cmd, extra,
 
 def test_accumulate_limit_message_uses_mebibytes(tmp_path, joined_file, cli_cmd):
     r = _run(cli_cmd, "train", str(joined_file), "-o", str(tmp_path / "o"), "-q", "--accumulate",
-             "--accumulate-limit", "0")
+             "--accumulate-limit", "0", "--spill-dir", str(tmp_path / "nonexistent"))
     assert r.returncode == 1 and b"MiB" in r.stderr and b" MB" not in r.stderr, r.stderr
+
+
+def test_decoding_line_names_the_estimator_and_storage(tmp_path, joined_file, cli_cmd):
+    spill = tmp_path / "spill"
+    spill.mkdir()
+    for extra, storage in (([], b"storage: memory"),
+                           (["--accumulate-limit", "0", "--spill-dir", str(spill)], b"storage: disk"),
+                           (["--no-accumulate"], b"storage: none")):
+        r = _run(cli_cmd, "train", str(joined_file), "-o", str(tmp_path / "o"), *extra, *FAST)
+        assert r.returncode == 0 and b"decoding:" in r.stderr and storage in r.stderr, r.stderr
+    assert not list(spill.iterdir())
+    quiet = _run(cli_cmd, "train", str(joined_file), "-o", str(tmp_path / "o"), "-q", *FAST)
+    assert b"decoding:" not in quiet.stderr
 
 
 def test_align_options_are_validated_on_every_path(tmp_path, joined_file, cli_cmd):

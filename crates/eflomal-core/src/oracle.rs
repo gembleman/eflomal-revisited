@@ -16,7 +16,7 @@ use std::time::Instant;
 
 use crate::bitext::View;
 use crate::cancel;
-use crate::chain::{acc_offsets, accumulate_into, null_fraction, Chain, ChainConfig};
+use crate::chain::{acc_offsets, accumulate_into, null_fraction, Acc, Chain, ChainConfig, Storage};
 use crate::counts::{
     fert_counts, jump_counts, lex_counts, sentence_fertility, sentence_jumps, FertCounts,
     JumpCounts, FERT_CATS, F_MAX, NULL,
@@ -241,12 +241,12 @@ pub fn run_chain(
         jump: JumpCounts::default(),
         ratio: Vec::new(),
         model: 1,
-        acc: Vec::new(),
+        acc: Acc::default(),
     };
     let last = last_model(&cfg.iters);
-    let acc_off = cfg.accumulate.then(|| acc_offsets(view));
+    let acc_off = (cfg.accumulate != Storage::None).then(|| acc_offsets(view));
     if let Some(ao) = &acc_off {
-        ch.acc = vec![0.0; ao[view.len()]];
+        ch.acc = Acc::zeroed(ao[view.len()], Storage::Memory, None).expect("memory accumulator");
     }
     let mut s = Scratch::default();
     let mut t = 0u32;
@@ -303,7 +303,8 @@ mod tests {
             iters,
             sampler: 0,
             priors: None,
-            accumulate: false,
+            accumulate: Storage::None,
+            spill_dir: None,
         }
     }
 
@@ -495,7 +496,7 @@ mod tests {
             jump: JumpCounts::default(),
             ratio: Vec::new(),
             model: 1,
-            acc: Vec::new(),
+            acc: Acc::default(),
         };
         let mut s = Scratch::default();
         let n = 200_000u32;

@@ -17,8 +17,8 @@ use eflomal_core::io::{write_atomic, Direction, Model};
 use eflomal_core::model::Hyper;
 use eflomal_core::pipeline::{
     align, align_config, align_fast, corpus_warnings, format_scores, mib_to_bytes,
-    symmetrize_pharaoh, train, try_with_threads, AlignConfig, Directions, Progress, TrainConfig,
-    Trained,
+    symmetrize_pharaoh, train, try_with_threads, AlignConfig, Directions, Estimator, Progress,
+    Sampler, TrainConfig, Trained,
 };
 use eflomal_core::priors::{make_priors, PriorSet};
 use eflomal_core::segment::{
@@ -164,18 +164,24 @@ struct SamplingArgs {
     #[arg(long)]
     block_sampler: bool,
     /// Require decoding from the average of the conditionals of every sweep of the last model
-    /// (paper Eq. 22, which is the default while it fits --accumulate-limit); fail instead of
-    /// falling back to each sampler's final-state conditional when it does not fit.
+    /// (paper Eq. 22, the default: in memory within --accumulate-limit, else in --spill-dir);
+    /// fail instead of falling back to each sampler's final-state conditional when neither fits.
     #[arg(long)]
     accumulate: bool,
     /// Decode from each sampler's final-state conditional alone (the chain's end state, not
     /// Eq. 22; no extra memory).
     #[arg(long, conflicts_with = "accumulate")]
     no_accumulate: bool,
-    /// Memory the accumulated conditionals may need, in MiB (Σ J·(I+1) floats per sampler and
-    /// direction).
+    /// Memory the accumulated conditionals may use, in MiB (Σ J·(I+1) floats per sampler and
+    /// direction); a larger accumulator goes to temporary files in --spill-dir.
     #[arg(long, value_name = "MiB", default_value_t = 4096)]
     accumulate_limit: u64,
+    #[arg(
+        long,
+        value_name = "DIR",
+        help = "Directory of the temporary files of an accumulator above --accumulate-limit                 (default: the system temporary directory)"
+    )]
+    spill_dir: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -272,7 +278,7 @@ struct AlignArgs {
     sampling: SamplingArgs,
     /// Deterministic decode without sampling: the posterior of the Model-2 HMM with the
     /// model's counts as parameters (fast; works on any number of sentences).
-    #[arg(long, conflicts_with_all = ["scores", "block_sampler", "accumulate", "no_accumulate"])]
+    #[arg(long, conflicts_with_all = ["scores", "block_sampler", "accumulate", "no_accumulate", "spill_dir"])]
     fast: bool,
     /// No progress output.
     #[arg(short, long)]
@@ -500,11 +506,19 @@ fn read_priors(path: &Path) -> R<PriorSet> {
 }
 
 impl SamplingArgs {
-    fn accumulate_mode(&self) -> Option<bool> {
+    fn estimator(&self) -> Option<Estimator> {
         match (self.accumulate, self.no_accumulate) {
-            (true, _) => Some(true),
-            (_, true) => Some(false),
+            (true, _) => Some(Estimator::Eq22),
+            (_, true) => Some(Estimator::FinalState),
             _ => None,
+        }
+    }
+
+    fn sampler(&self) -> Sampler {
+        if self.block_sampler {
+            Sampler::Block
+        } else {
+            Sampler::Sequential
         }
     }
 }
@@ -574,11 +588,12 @@ fn cmd_train(a: TrainArgs) -> R<()> {
         length: a.sampling.length,
         iters: iters(&a.sampling),
         scores: a.scores,
-        exact: !a.sampling.block_sampler,
+        sampler: a.sampling.sampler(),
         priors: priors.map(Arc::new),
         keep_model: a.save.is_some(),
-        accumulate: a.sampling.accumulate_mode(),
+        estimator: a.sampling.estimator(),
         accumulate_limit: mib_to_bytes(a.sampling.accumulate_limit)?,
+        spill_dir: a.sampling.spill_dir.clone(),
     };
     cfg.validate()?;
     let mut outputs: Vec<(&str, PathBuf)> = Vec::new();
@@ -642,6 +657,9 @@ fn cmd_train(a: TrainArgs) -> R<()> {
                 it[2],
                 t0.elapsed().as_secs_f64()
             );
+            if let Some(d) = &out.decoding {
+                eprintln!("{d}");
+            }
         }
         Ok(out)
     })??;
@@ -733,9 +751,10 @@ fn cmd_align(a: AlignArgs) -> R<()> {
         length: Some(a.sampling.length),
         iters: iters(&a.sampling),
         scores: a.scores,
-        exact: !a.sampling.block_sampler,
-        accumulate: a.sampling.accumulate_mode(),
+        sampler: a.sampling.sampler(),
+        estimator: a.sampling.estimator(),
         accumulate_limit: Some(mib_to_bytes(a.sampling.accumulate_limit)?),
+        spill_dir: a.sampling.spill_dir.clone(),
     };
     align_config(&model, &cfg)?.validate()?;
     let mut inputs = vec![model_path.as_path(), input.as_path()];
@@ -770,6 +789,9 @@ fn cmd_align(a: AlignArgs) -> R<()> {
         }
         if !quiet {
             eprintln!("aligned, {:.1} s", t0.elapsed().as_secs_f64());
+            if let Some(d) = &out.decoding {
+                eprintln!("{d}");
+            }
         }
         Ok(match a.symmetrize {
             Some(m) => (

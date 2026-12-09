@@ -22,8 +22,8 @@ use eflomal_core::io::{write_atomic, Direction, Model, ModelError};
 use eflomal_core::model::Hyper;
 use eflomal_core::pipeline::{
     align as core_align, align_config, align_fast_with, corpus_warnings, format_scores,
-    mib_to_bytes, symmetrize_pharaoh, train as core_train, try_with_threads, AlignConfig,
-    Directions, Progress, TrainConfig, Trained,
+    mib_to_bytes, symmetrize_pharaoh, train as core_train, try_with_threads, AlignConfig, Decoding,
+    Directions, Estimator, Progress, Sampler, TrainConfig, Trained,
 };
 use eflomal_core::priors::{make_priors as core_make_priors, PriorSet};
 use eflomal_core::segment::{
@@ -36,7 +36,7 @@ use pyo3::exceptions::{
 };
 use pyo3::prelude::*;
 use pyo3::pymodule;
-use pyo3::types::{PyBytes, PySlice};
+use pyo3::types::{PyBytes, PyDict, PySlice};
 
 type Links = Vec<Link>;
 
@@ -335,10 +335,39 @@ struct PyAlignments {
     scores: Option<Vec<f64>>,
     /// Start offset of every line, plus the end of the text.
     bounds: Vec<usize>,
+    decoding: Option<Decoding>,
+}
+
+fn decoding_dict<'py>(py: Python<'py>, d: &Decoding) -> PyResult<Bound<'py, PyDict>> {
+    let out = PyDict::new(py);
+    out.set_item("sampler", d.sampler.name())?;
+    out.set_item("estimator", d.estimator.name())?;
+    out.set_item("sweeps", d.sweeps)?;
+    out.set_item("samplers", d.samplers)?;
+    out.set_item("storage", d.storage.name())?;
+    Ok(out)
+}
+
+fn sampler_of(exact: bool) -> Sampler {
+    if exact {
+        Sampler::Sequential
+    } else {
+        Sampler::Block
+    }
+}
+
+fn estimator_of(accumulate: Option<bool>) -> Option<Estimator> {
+    accumulate.map(|a| {
+        if a {
+            Estimator::Eq22
+        } else {
+            Estimator::FinalState
+        }
+    })
 }
 
 impl PyAlignments {
-    fn from_parts(text: Vec<u8>, scores: Option<Vec<f64>>) -> Self {
+    fn from_parts(text: Vec<u8>, scores: Option<Vec<f64>>, decoding: Option<Decoding>) -> Self {
         let mut bounds = vec![0];
         bounds.extend(
             text.iter()
@@ -353,6 +382,7 @@ impl PyAlignments {
             text,
             scores,
             bounds,
+            decoding,
         }
     }
 
@@ -381,6 +411,14 @@ impl PyAlignments {
 impl PyAlignments {
     fn __len__(&self) -> usize {
         self.n()
+    }
+
+    #[getter]
+    fn decoding<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
+        self.decoding
+            .as_ref()
+            .map(|d| decoding_dict(py, d))
+            .transpose()
     }
 
     fn __getitem__(&self, py: Python<'_>, index: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
@@ -492,6 +530,7 @@ struct TrainData {
     iterations: [usize; 3],
     /// `pipeline::corpus_warnings` of the training corpus.
     warnings: Vec<String>,
+    decoding: Option<Decoding>,
 }
 
 struct Inner {
@@ -607,7 +646,7 @@ impl Inner {
 type OptionsTuple = (u8, usize, u64, f64, f64, f64, f64, TextTuple);
 
 /// The sampling arguments of `align_many`: `(seed, samplers, length, iterations, exact,
-/// accumulate (None: Eq. 22 within the limit), accumulate_limit in MB)`.
+/// accumulate (None: Eq. 22 in memory or on disk), accumulate_limit in MB, spill_dir)`.
 type SamplingTuple = (
     Option<u64>,
     Option<usize>,
@@ -616,6 +655,7 @@ type SamplingTuple = (
     bool,
     Option<bool>,
     u64,
+    Option<PathBuf>,
 );
 
 type SegmentationTuple = (&'static str, bool, u64, (u64, u64, u64), (u64, u64, u64));
@@ -673,6 +713,16 @@ impl PyModel {
             .train
             .as_ref()
             .map_or_else(Vec::new, |t| t.warnings.clone())
+    }
+
+    #[getter]
+    fn training_decoding<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
+        self.inner
+            .train
+            .as_ref()
+            .and_then(|t| t.decoding.as_ref())
+            .map(|d| decoding_dict(py, d))
+            .transpose()
     }
 
     /// Iterations of Model 1, 2, 3 of the training run, or `None` for a loaded model.
@@ -789,7 +839,12 @@ impl PyModel {
         let sel = inner.select(symmetrize, direction)?;
         inner.train_data()?;
         let text = py.detach(|| inner.training_text(&sel))?;
-        Ok(PyAlignments::from_parts(text, inner.training_scores(&sel)?))
+        let decoding = inner.train_data()?.decoding;
+        Ok(PyAlignments::from_parts(
+            text,
+            inner.training_scores(&sel)?,
+            decoding,
+        ))
     }
 
     /// Write the training alignments to `path` in Pharaoh format.
@@ -835,10 +890,11 @@ impl PyModel {
         if fast && scores {
             return Err(PyValueError::new_err("fast decoding has no scores"));
         }
-        let (seed, samplers, length, (i1, i2, i3), exact, accumulate, limit_mb) = sampling;
-        if fast && (!exact || accumulate.is_some()) {
+        let (seed, samplers, length, (i1, i2, i3), exact, accumulate, limit_mb, spill_dir) =
+            sampling;
+        if fast && (!exact || accumulate.is_some() || spill_dir.is_some()) {
             return Err(PyValueError::new_err(
-                "fast decoding does not sample: exact=False and accumulate do not apply",
+                "fast decoding does not sample: exact=False, accumulate and spill_dir do not apply",
             ));
         }
         let directions = match sel {
@@ -853,9 +909,10 @@ impl PyModel {
             length: Some(length),
             iters: [i1, i2, i3],
             scores,
-            exact,
-            accumulate,
+            sampler: sampler_of(exact),
+            estimator: estimator_of(accumulate),
             accumulate_limit: Some(mib_to_bytes(limit_mb).map_err(PyValueError::new_err)?),
+            spill_dir,
         };
         align_config(&inner.model, &cfg)
             .and_then(|c| c.validate())
@@ -864,7 +921,7 @@ impl PyModel {
         let tgt = tgt.map(|t| text_arg(t, "tgt")).transpose()?;
         let slot = Mutex::new(None);
         let reporter = Reporter::new(progress.as_ref(), &slot);
-        let (text, scores, warnings) =
+        let (text, scores, decoding, warnings) =
             run_interruptible(py, &slot, || -> PyResult<AlignedText> {
                 pooled(threads, || {
                     let bitext = load_bitext(src, tgt, &inner.model.options.text)?;
@@ -876,6 +933,7 @@ impl PyModel {
                     }
                     .map_err(PyValueError::new_err)?;
                     warnings.extend(out.warnings.iter().cloned());
+                    let decoding = out.decoding;
                     Ok(match sel {
                         Sel::Sym(m) => (
                             symmetrize_pharaoh(
@@ -885,11 +943,13 @@ impl PyModel {
                             )
                             .map_err(PyValueError::new_err)?,
                             None,
+                            decoding,
                             warnings,
                         ),
                         Sel::Dir(_) => (
                             out.fwd.or(out.inv).expect("one direction"),
                             out.fwd_scores.or(out.inv_scores),
+                            decoding,
                             warnings,
                         ),
                     })
@@ -900,12 +960,12 @@ impl PyModel {
             let msg = std::ffi::CString::new(w).expect("no NUL in a warning");
             PyErr::warn(py, &py.get_type::<PyRuntimeWarning>(), &msg, 3)?;
         }
-        Ok(PyAlignments::from_parts(text, scores))
+        Ok(PyAlignments::from_parts(text, scores, decoding))
     }
 }
 
-/// Text, scores and warnings of one `align_many` call.
-type AlignedText = (Vec<u8>, Option<Vec<f64>>, Vec<String>);
+/// Text, scores, decoding and warnings of one `align_many` call.
+type AlignedText = (Vec<u8>, Option<Vec<f64>>, Option<Decoding>, Vec<String>);
 
 // ---------------------------------------------------------------------------------------------
 // Training
@@ -919,7 +979,7 @@ fn read_priors(path: &Path) -> PyResult<PriorSet> {
 #[pyfunction]
 #[pyo3(signature = (src, tgt, threads, directions, seed, model, samplers, length, iterations,
                     hyper, priors, text, scores, exact, accumulate,
-                    accumulate_limit, segment="auto", progress=None))]
+                    accumulate_limit, segment="auto", progress=None, spill_dir=None))]
 fn train(
     py: Python<'_>,
     src: &Bound<'_, PyAny>,
@@ -940,6 +1000,7 @@ fn train(
     accumulate_limit: u64,
     segment: &str,
     progress: Option<Py<PyAny>>,
+    spill_dir: Option<PathBuf>,
 ) -> PyResult<PyModel> {
     let (lex_alpha, jump_alpha, fert_alpha, null_prior) = hyper;
     let opts = text_options(text)?;
@@ -958,11 +1019,12 @@ fn train(
         length,
         iters: [iterations.0, iterations.1, iterations.2],
         scores,
-        exact,
+        sampler: sampler_of(exact),
         priors: None,
         keep_model: true,
-        accumulate,
+        estimator: estimator_of(accumulate),
         accumulate_limit: mib_to_bytes(accumulate_limit).map_err(PyValueError::new_err)?,
+        spill_dir,
     };
     cfg.validate().map_err(PyValueError::new_err)?;
     let src = text_arg(src, "src")?;
@@ -995,6 +1057,7 @@ fn train(
         inv_scores,
         iterations,
         model,
+        decoding,
         warnings: _,
     } = trained;
     let data = TrainData {
@@ -1007,6 +1070,7 @@ fn train(
         skipped,
         iterations,
         warnings,
+        decoding,
     };
     Ok(PyModel {
         inner: Arc::new(Inner::new(model.expect("keep_model"), Some(data))),

@@ -4,8 +4,8 @@
 use eflomal_core::bitext::{Bitext, Parsed, TextOptions};
 use eflomal_core::io::{Direction, Model};
 use eflomal_core::pipeline::{
-    align, align_fast, corpus_warnings, train, with_threads, AlignConfig, Directions, TrainConfig,
-    Trained,
+    align, align_fast, corpus_warnings, train, with_threads, AlignConfig, Directions, Sampler,
+    TrainConfig, Trained,
 };
 use eflomal_core::segment::Segment;
 
@@ -30,18 +30,18 @@ const JOINED: &[&[u8]] = &[
 
 fn configs() -> Vec<TrainConfig> {
     let mut v = Vec::new();
-    for (model, samplers, iters, exact, scores) in [
-        (3, 3, [Some(2), Some(2), Some(3)], false, true),
-        (1, 1, [Some(1), None, None], false, false),
-        (2, 2, [Some(0), Some(0), None], true, false),
-        (3, 8, [Some(0), Some(0), Some(0)], false, true),
-        (3, 2, [Some(1), Some(0), Some(2)], true, true),
+    for (model, samplers, iters, sampler, scores) in [
+        (3, 3, [Some(2), Some(2), Some(3)], Sampler::Block, true),
+        (1, 1, [Some(1), None, None], Sampler::Block, false),
+        (2, 2, [Some(0), Some(0), None], Sampler::Sequential, false),
+        (3, 8, [Some(0), Some(0), Some(0)], Sampler::Block, true),
+        (3, 2, [Some(1), Some(0), Some(2)], Sampler::Sequential, true),
     ] {
         v.push(TrainConfig {
             model,
             samplers,
             iters,
-            exact,
+            sampler,
             scores,
             keep_model: true,
             ..TrainConfig::default()
